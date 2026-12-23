@@ -7,7 +7,9 @@ struct ViewUniform {
     view_proj: mat4x4f,
     // xyz = direction the light travels (normalized), w unused.
     sun_dir: vec4f,
-    // x = ambient amount, yzw unused.
+    // x = ambient amount, or the brightness by night when w is above 0;
+    // y = the diagnostic view; z = the tiles' outlines; w = the brightness
+    // by day.
     params: vec4f,
     // Aerial perspective. Mirrors tuile_atmosphere::AerialPerspective field for
     // field; that crate owns the physics, this only spends it.
@@ -235,6 +237,9 @@ fn layer(dst: vec4f, tex: texture_2d<f32>, uv: vec2f, slot: u32) -> vec4f {
     );
 }
 
+/// sin(6°): between day and night, from sunset to the sun six degrees down.
+const TWILIGHT: f32 = 0.10452846;
+
 /// Diagnostic views, selected by `view.params.y`. Zero is the real picture.
 ///
 /// They exist because "there is black on the globe" is not a diagnosis: a black
@@ -431,9 +436,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         }
         n = normalize(in.world - centre);
     }
-    let lambert = max(dot(n, -view.sun_dir.xyz), 0.0);
+    let height = dot(n, -view.sun_dir.xyz);
+    let lambert = max(height, 0.0);
     let ambient = view.params.x;
-    let lit = albedo.rgb * (ambient + (1.0 - ambient) * lambert);
+    let light = select(
+        ambient + (1.0 - ambient) * lambert,
+        mix(ambient, view.params.w, smoothstep(-TWILIGHT, 0.0, height)),
+        view.params.w > 0.0,
+    );
 
     let mode = view.params.y;
     // The uv a pixel spans: taken here, in uniform control flow, for the
@@ -549,7 +559,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // composed for the display; the ground is lit in linear light.
     let water = sea_here(in.uv, in.world, albedo.rgb, view.air.eye.xyz, -view.sun_dir.xyz, fp);
     let base = mix(albedo.rgb, sea_srgb_to_linear(water.rgb), water.a);
-    let shown = base * (ambient + (1.0 - ambient) * lambert);
+    let shown = base * light;
     var seen = aerial_perspective(shown, in.world, in.height, view.air);
     if (outlines) { seen = outlined(seen, in.uv, uv_d); }
     return vec4f(seen, albedo.a);
