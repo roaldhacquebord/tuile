@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The checks of this fork's trunk, for the crates muninn uses. Upstream's own
+# workflows need its runners, so they are turned off in this fork's settings.
+name: muninn
+
+on:
+  pull_request:
+    branches: [muninn]
+  push:
+    branches: [muninn]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: muninn-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGES: >-
+    -p tuile-atmosphere -p tuile-budget -p tuile-camera -p tuile-core -p tuile-overlay
+    -p tuile-planetary -p tuile-terrain -p tuile-web -p tuile-wgpu
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-host
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked $PACKAGES --all-targets -- -D warnings
+      - run: cargo check --locked --target wasm32-unknown-unknown -p tuile-core -p tuile-web
+
+  # A test that needs a GPU finds none here and passes empty: those run on our
+  # own machines.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-host
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: nextest@0.9.148
+      - run: cargo nextest run --locked --cargo-profile ci-test --profile ci $PACKAGES
