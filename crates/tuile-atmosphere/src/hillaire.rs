@@ -75,7 +75,7 @@ const IRRADIANCE_TABLE_DIRECTIONS: usize = 384;
 /// differ from this one by a few parts in a thousand.
 pub const LUT_RADIUS: f64 = 6_360_000.0;
 /// The sun's angular radius, in radians: half of 0.533°.
-pub const SUN_ANGULAR_RADIUS: f64 = 0.004_652;
+pub const SUN_ANGULAR_RADIUS: f64 = crate::air_defaults::SUN_ANGULAR_RADIUS_RAD;
 
 /// Steps of each ray of the multiple-scattering table, and its directions.
 const MULTI_SCATTERING_STEPS: usize = 20;
@@ -1572,7 +1572,7 @@ impl MeterSums {
 
 /// The reflectance a camera's meter takes a scene for: middle grey. Sky is
 /// metered as the light that would make ground of it as bright.
-pub const METER_REFLECTANCE: f64 = 0.18;
+pub const METER_REFLECTANCE: f64 = crate::air_defaults::CAMERA_METER_REFLECTANCE;
 
 /// The share of the air's optical depth from the ground straight up a
 /// meter's ray of the sky must cross to count whole
@@ -1736,7 +1736,10 @@ mod tests {
         };
         let air = LutAtmosphere::new(params);
         let depth = -air.transmittance(LUT_RADIUS, 1.0)[1].ln();
-        assert!((depth - 0.108).abs() < 0.005, "τ = {depth}");
+        // Bodhaine et al. 1999's cross-section at 550 nm over the U.S.
+        // Standard Atmosphere 1976's column, as the medium derives it:
+        // σ·H = 0.09713 (the table, read on a sphere: 0.09713 too).
+        assert!((depth - 0.09713).abs() < 0.0005, "τ = {depth}");
         // And through all the air, blue loses most.
         let t = air.transmittance(LUT_RADIUS, 1.0);
         assert!(t[0] > t[1] && t[1] > t[2], "{t:?}");

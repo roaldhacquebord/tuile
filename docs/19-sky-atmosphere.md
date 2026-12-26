@@ -509,16 +509,24 @@ environment by a native host (`tuile-film-render`, `tuile-film-produce` and
 the farm through `RenderSpec`, the desktop viewer), validated in one place —
 `tuile_atmosphere::tuning::AirTuning::from_env` — and handed to the shaders
 through their uniforms. Unset, each is today's constant: with no variable
-set, the film's name and its pictures are those of before, to the byte
-(`tests/atmosphere.rs`, `an_atmosphere_films_pictures_are_the_same_to_the_byte`
-and `a_default_films_pictures_are_the_same_to_the_byte`, on the Apple GPU they
-were frozen on). None is a switch: drawing the physical atmosphere at all is
+set, the film's name is that of before, and its pictures are held by what
+they measure (`tests/picture_intervals.rs`: radiance ratios, fitted
+extinction, the discs' place and size, held within stated bounds on every
+adapter). None is a switch: drawing the physical atmosphere at all is
 still `--atmosphere` / `--turbidity`. A value that is not a finite number in
 its range is refused, naming the variable, its value and the range. The
 look's flags (`--exposure`, `--turbidity`, …) are applied after the
 environment and win. Every value that changes the picture is in the look,
 and so in the film's name (`engine::film_prefix`): a film rendered under
 other settings is another film, never a cached one.
+
+The defaults themselves live in one file,
+`crates/tuile-atmosphere/air-defaults.toml` (schema
+`tuile-air-defaults/1`), read at build time into the engine's constants:
+no module holds a default of its own, and the `Default` column of
+`tuning::KNOBS` is generated from the same values. A default is changed in
+that file, and `tests/air_defaults.rs` holds every one to the bits it had
+when the file was transcribed.
 
 | Variable | Default | Range | What it does |
 |---|---|---|---|
@@ -536,7 +544,8 @@ other settings is another film, never a cached one.
 | `TUILE_AIR_WHITE_ADAPTATION` | 0.35 | 0 – 1 | how far the white balance goes to the light's white |
 | `TUILE_AIR_METER_REFLECTANCE` | 0.18 | 0.05 – 0.5 | the reflectance the meter takes the scene for |
 | `TUILE_AIR_METER_FLOOR` | 1.0 | 0.001 – 10⁶ | the floor ε of the meter's log-average, in night-floor lights |
-| `TUILE_AIR_VEIL_BOUND` | 6.0 | 1 – 100 | soft cap of the veil, in ground-of-0.1 lights |
+| `TUILE_AIR_VEIL_BOUND` | 0.0 | 0 – 100 | soft cap of the veil where the ground is seen, in ground-of-0.1 lights; 0: none (the default, fitted) |
+| `TUILE_AIR_VEIL_RELEASE` | 1.0 | 0.01 – 100 | power p of the bound's release, 1 - T^p |
 | `TUILE_AIR_MARCH_STEPS` | 12 | 4 – 64, whole | steps of the eye-to-ground march under 10 km |
 | `TUILE_AIR_MARCH_STEPS_HIGH` | 24 | 4 – 128, whole | the same from over 10 km |
 | `TUILE_AIR_REFLECTANCE` | 6.5 (0.7 stored imagery) | 0.1 – 50 | real reflectance an imagery value of one stands for |
@@ -549,6 +558,9 @@ other settings is another film, never a cached one.
 | `TUILE_LOOK_SUN_LIGHT` | 2.5,2.45,2.3 | 0 – 100 each | the calibration sun (linear RGB) |
 | `TUILE_LOOK_SKY_LIGHT` | 0.72,0.76,0.8 | 0 – 100 each | the calibration dome |
 | `TUILE_LOOK_HIGHLIGHT_KNEE` | 0.5 | 0.05 – 0.95 | where highlights start to roll off |
+| `TUILE_LOOK_LOCAL_TONE` | 0 | 0 – 0.9 | the local tone's strength k: each region pulled towards middle grey (`tuile_atmosphere::tone`); 0: the global picture |
+| `TUILE_LOOK_LOCAL_TONE_CLAMP` | 1.5 | 0 – 4 | the most the local tone moves a region, stops |
+| `TUILE_LOOK_LOCAL_TONE_LATITUDE` | 1.5 | 0 – 4 | stops about middle grey the local tone nearly leaves alone |
 
 Not tuning values, on purpose: `DAYLIGHT_EV100` (a label: it cancels out of
 every exposure), the metering grid (24×14 rays: sampling), the tables' sizes

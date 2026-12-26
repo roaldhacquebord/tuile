@@ -16,7 +16,10 @@
 use crate::hillaire::{Calibration, SkyLight};
 use crate::illumination::CameraResponse;
 use crate::towns::TownLook;
-use crate::tuning::{AirTuning, DEFAULT_HIGHLIGHT_KNEE, DEFAULT_MARCH_STEPS, DEFAULT_VEIL_BOUND};
+use crate::tuning::{
+    AirTuning, DEFAULT_HIGHLIGHT_KNEE, DEFAULT_MARCH_STEPS, DEFAULT_VEIL_BOUND,
+    DEFAULT_VEIL_RELEASE,
+};
 
 /// What a renderer's look says of the physical atmosphere.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +61,11 @@ pub struct SkyLook {
     pub glare: f32,
     /// [`crate::tuning::VEIL_BOUND`].
     pub veil_bound: f32,
+    /// [`crate::tuning::VEIL_RELEASE`].
+    pub veil_release: f32,
+    /// The local tone ([`crate::tone`]), drawn by a renderer whose last pass
+    /// reads the grid: the viewer's frame where its device builds it.
+    pub local_tone: crate::tone::LocalTone,
     /// [`crate::tuning::MARCH_STEPS`] and its high twin.
     pub march_steps: [u32; 2],
     /// How the night lights' towns are drawn, where a renderer holds night
@@ -72,13 +80,13 @@ impl Default for SkyLook {
         Self {
             calibration: Calibration {
                 // The film's `Vec3 × f32`, channel by channel: the same
-                // floats.
-                sun: [1.0f32 * 2.5, 0.98 * 2.5, 0.92 * 2.5],
-                sky: [0.9f32 * 0.8, 0.95 * 0.8, 1.0 * 0.8],
-                reflectance: 6.5,
+                // floats, as `air-defaults.toml` writes them.
+                sun: crate::air_defaults::LOOK_CALIBRATION_SUN_RGB,
+                sky: crate::air_defaults::LOOK_CALIBRATION_SKY_RGB,
+                reflectance: crate::air_defaults::LOOK_REFLECTANCE,
                 camera: CameraResponse::TODAY,
             },
-            exposure_ev: 1.0,
+            exposure_ev: crate::air_defaults::LOOK_EXPOSURE_EV,
             white_balance: [1.0; 3],
             highlight_knee: DEFAULT_HIGHLIGHT_KNEE,
             air_ev: 0.0,
@@ -88,6 +96,8 @@ impl Default for SkyLook {
             moon_scale: 1.0,
             glare: 1.0,
             veil_bound: DEFAULT_VEIL_BOUND,
+            veil_release: DEFAULT_VEIL_RELEASE,
+            local_tone: crate::tuning::DEFAULT_LOCAL_TONE,
             march_steps: DEFAULT_MARCH_STEPS,
             towns: TownLook::default(),
         }
@@ -111,6 +121,8 @@ impl SkyLook {
             exposure_ev: t.exposure_ev.unwrap_or(self.exposure_ev),
             highlight_knee: air.highlight_knee,
             veil_bound: air.veil_bound,
+            veil_release: air.veil_release,
+            local_tone: air.local_tone,
             march_steps: air.march_steps,
             ..self
         }
@@ -145,9 +157,14 @@ pub fn luminance(c: [f64; 3]) -> f64 {
 /// `roll_off` in `seen.wgsl`, on the CPU: past `knee`, a colour's luminance
 /// is bent towards one by a `tanh`, its channels keeping their ratios —
 /// nothing is clipped here; a display clips each channel at one after it.
-/// Below the knee, the identity. Held to the shader by
+/// Below the knee, the identity; a knee of one or more rolls nothing off
+/// (a picture whose highlights are rolled off by a later pass, the local
+/// tone's: [`crate::tone`]). Held to the shader by
 /// `tests/disc_seen.rs`.
 pub fn roll_off(linear: [f64; 3], knee: f64) -> [f64; 3] {
+    if knee >= 1.0 {
+        return linear;
+    }
     let lit = luminance(linear);
     if lit <= knee {
         return linear;

@@ -176,7 +176,7 @@ fn akimov(alpha: f32, x1: f32, x2: f32, mu: f32) -> f32 {
     if (room <= 1e-6 || mu < 0.0) { return 0.0; }
     let k = ATMOSPHERE_PI / room;
     // π/2 − γ: 0 at the limb on the sun's side, π at the far limb.
-    let u = atan2(mu, x1);
+    let u = angle_of(mu, x1);
     if (k * u >= ATMOSPHERE_PI) { return 0.0; }
     let s = sin(u);
     var ratio = k;
@@ -210,8 +210,8 @@ fn moon_ground(n: vec3f, level: f32) -> MoonGround {
     let rows = atmosphere.moon_body;
     if (rows[0].w <= 0.0) { return g; }
     let q = normalize(vec3f(dot(rows[0].xyz, n), dot(rows[1].xyz, n), dot(rows[2].xyz, n)));
-    let lat = asin(clamp(q.z, -1.0, 1.0));
-    let lon = atan2(q.y, q.x);
+    let lat = elevation_of(q.z);
+    let lon = angle_of(q.y, q.x);
     // A texel of the level, radians of the Moon's arc.
     let d = ATMOSPHERE_PI / f32(textureDimensions(moon_surface).y) * exp2(level);
     let here = moon_surface_at(lat, lon, level);
@@ -495,18 +495,15 @@ fn through_the_air(
     var radiance = radiance_in;
     var veil = veil_in;
     {
-        // The veil bounded: never more than a few times the light of the
-        // ground under it, on ground of a tenth's reflectance. By day the
-        // air seldom reaches it; at twilight the air, still lit by the sky
-        // high above, would otherwise lay a uniform grey over ground lit by
-        // little — and the relief would go. A soft bound: the veil it
-        // leaves keeps its colour and its gradient with distance.
-        let luma = REC709_LUMA;
+        // The veil over the ground: the air's whole veil by default, or
+        // bounded where the ground is seen and let go as the air hides it
+        // (`veil_over_ground`, the CPU's `tuile_atmosphere::veil`).
         let lit = ground_light_of(lights, up, ambient, 1.0);
         let texel = 0.1 * atmosphere.illuminance.y / (ATMOSPHERE_PI * max(atmosphere.ground.y, 1e-30));
-        let cap = atmosphere.tuning.x * texel * dot(lit, luma);
-        let v = dot(veil, luma);
-        veil /= sqrt(1.0 + (v / max(cap, 1e-30)) * (v / max(cap, 1e-30)));
+        veil = veil_over_ground(
+            veil, dot(through, REC709_LUMA), texel * dot(lit, REC709_LUMA),
+            atmosphere.tuning.x, atmosphere.bodies.w,
+        );
     }
     radiance = radiance * through
         + veil
@@ -532,11 +529,13 @@ fn through_the_air(
 // luminance bends towards white and never reaches past it, colours keeping
 // their ratios. A picture pushed bright keeps what its bright ground
 // showed, where a straight clip turned towns and beaches to flat white.
+// A knee of one or more rolls nothing off: a later pass does (the local
+// tone's, `tone.wgsl`).
 fn roll_off(linear: vec3f, knee: f32) -> vec3f {
     let luma = REC709_LUMA;
     let lit = dot(linear, luma);
     var out = linear;
-    if (lit > knee) {
+    if (knee < 1.0 && lit > knee) {
         // tanh of a large number is 1, but written as a ratio of two
         // exponentials some drivers make it ∞/∞: a sun's disc, thousands of
         // times white, came out black. Past 10 it is 1 to the last bit.

@@ -182,6 +182,48 @@ impl std::fmt::Debug for OffscreenStart {
     }
 }
 
+/// The budget's signals as of an instant: what the terminal's budget views
+/// are written from, the window's own numbers as text.
+#[derive(Debug, Clone)]
+pub struct BudgetSample {
+    signals: tuile_core::budget::BudgetSignals,
+    at: std::time::Instant,
+}
+
+impl BudgetSample {
+    /// Whether the signals are the same as `other`'s: published again with
+    /// nothing changed is no news.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.signals == other.signals
+    }
+
+    /// The views, each a name and lines of at most `cols` characters; the
+    /// rates are against `before`.
+    pub fn views(&self, before: Option<&Self>, cols: usize) -> Vec<(&'static str, Vec<String>)> {
+        let before = before.map(|b| (&b.signals, self.at.duration_since(b.at).as_secs_f64()));
+        tuile_ui::budget_text::views(&self.signals, before, cols)
+            .into_iter()
+            .map(|view| (view.name, view.lines))
+            .collect()
+    }
+
+    /// One line: what the GPU holds against the budget, the loads, the
+    /// pressure.
+    pub fn summary(&self) -> String {
+        tuile_ui::budget_text::summary(&self.signals)
+    }
+}
+
+/// The legend of every budget view, for the help.
+pub const BUDGET_LEGEND: [&str; 4] = tuile_ui::budget_text::LEGEND;
+
+/// The folder the window's snapshots go into by default (`Pictures/Tuile`
+/// in the home directory): where the terminal saves a capture when it is
+/// not told. `None` where there is no home.
+pub fn captures_folder() -> Option<std::path::PathBuf> {
+    crate::photo::folder(&crate::photo::SnapshotSettings::default())
+}
+
 /// What the command line asked: a start, or the usage.
 pub enum Asked {
     Start(Box<OffscreenStart>),
@@ -596,6 +638,29 @@ impl OffscreenViewer {
     /// Brings the application up on one offscreen eye of `start.size`.
     pub fn start(start: OffscreenStart) -> Result<Self, Refused> {
         let profile = crate::profile::Profile::current();
+        let mut start = start;
+        // The tilesets on offer: the host's, then the scene's it does not
+        // have; those on: what a scene or a flag says, else what the
+        // settings and TUILE_TILESETS ask for, else what the person left on
+        // in the window (read, never written: a shell keeps no choice of
+        // its own).
+        let mut offered = start.host.tilesets();
+        for choice in std::mem::take(&mut start.tilesets) {
+            if !offered.iter().any(|o| o.asset == choice.asset) {
+                offered.push(choice);
+            }
+        }
+        if start.tilesets_on.is_empty() {
+            let asked = crate::native::settings::tilesets(None, &crate::host::Machine)
+                .map_err(Refused::Session)?;
+            start.tilesets_on = crate::native::settings::tilesets_on(
+                asked,
+                &offered,
+                &crate::host::Machine,
+                crate::native::tilesets_kept_on,
+            );
+        }
+        start.tilesets = offered;
         let brought = bring_up(Bringing {
             start,
             rig: Rig::MONO,
@@ -783,6 +848,16 @@ impl OffscreenViewer {
         self.app.link_to_this_view()
     }
 
+    /// The budget's published signals now, the ones the window's board is
+    /// drawn from: `None` before the first (they are published every half
+    /// second).
+    pub fn budget(&self) -> Option<BudgetSample> {
+        tuile_core::metrics::budget().map(|signals| BudgetSample {
+            signals,
+            at: std::time::Instant::now(),
+        })
+    }
+
     /// Whose pictures these are, as text: the imagery layer's name and
     /// attribution and the credits of the 3D Tiles drawn. Never empty once
     /// a layer is drawn; a front end shows it whole.
@@ -813,6 +888,22 @@ impl OffscreenViewer {
             .map(|layer| layer.key.clone())
             .ok_or_else(|| format!("there is no imagery layer {}", index + 1))?;
         self.apply_link(&format!("{}://imagery?name={key}", crate::steer::scheme()))
+    }
+
+    /// The host's 3D Tiles tilesets: asset number, name, and whether it is
+    /// switched on.
+    pub fn tilesets(&self) -> Vec<(i64, String, bool)> {
+        self.app.tileset_list()
+    }
+
+    /// Switches the tileset `asset` on or off: the same
+    /// `tileset?asset=&show=` link the window's menu and a script send.
+    pub fn switch_tileset(&mut self, asset: i64, on: bool) -> Result<(), String> {
+        let show = if on { "on" } else { "off" };
+        self.apply_link(&format!(
+            "{}://tileset?asset={asset}&show={show}",
+            crate::steer::scheme()
+        ))
     }
 
     /// Carries out a steering link (`tuile://goto?…`, any action a link can

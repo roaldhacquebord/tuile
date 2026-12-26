@@ -578,6 +578,20 @@ fn light_along(c: f32, weight: f32, radius: f32) -> Light {
 
 // The Moon's light against the sun's, in its own colour: its strength
 // times its colour at the sun's luminance.
+// The veil `veil` drawn over ground the air lets `through` of (the
+// luminance of its transmittance), ground of a tenth's reflectance there
+// shining `ground`: under a bound `bound` (0: none) held softly under that
+// many times `ground` where the ground is seen, and let go by 1 − T^p, `p`
+// the release's power. The CPU's twin is `tuile_atmosphere::veil`.
+fn veil_over_ground(veil: vec3f, through: f32, ground: f32, bound: f32, release: f32) -> vec3f {
+    var strength = 0.0;
+    if (bound > 0.0) { strength = 1.0 / bound; }
+    let x = strength * dot(veil, REC709_LUMA) / max(ground, 1e-30);
+    let held = 1.0 / sqrt(1.0 + x * x);
+    let let_go = 1.0 - pow(clamp(through, 0.0, 1.0), max(release, 0.0));
+    return veil * (held + (1.0 - held) * let_go);
+}
+
 fn moonlight() -> vec3f {
     return atmosphere.moon.w * atmosphere.moon_colour.xyz;
 }
@@ -954,10 +968,17 @@ fn behind_a_disc(n: vec3f) -> bool {
 // the same transmittance the sun's light comes through. Never switched
 // off: by day a star is a few millionths of the sky's light in its pixel
 // and the camera's response alone decides whether it shows. Hidden by the
-// sun's and the Moon's discs; the planet hides it in `sky_seen`, the
-// terrain by being drawn over it.
+// sun's and the Moon's discs; by the planet, along a line of sight that
+// meets it as `sky_seen` has it — the transmittance table is not nought under
+// the horizon, where it reads its grazing row — and by the terrain by
+// being drawn over it.
 fn stars_seen(n: vec3f, sight: vec3f, sigma: f32) -> vec3f {
     if (sigma <= 0.0 || behind_a_disc(n)) { return vec3f(0.0); }
+    let h = max(atmosphere.sun.w, 0.0);
+    let up = atmosphere.up.xyz;
+    if (ground_distance(LUT_RADIUS + h, dot(lut_direction(sight, up, h), up), h) >= 0.0) {
+        return vec3f(0.0);
+    }
     let c = vec3f(dot(atmosphere.stars_x.xyz, n), dot(atmosphere.stars_y.xyz, n), dot(atmosphere.stars_z.xyz, n));
     let cell = star_texel(star_cell(c));
     let first = STAR_ENTRY_FIRST + u32(cell.x);

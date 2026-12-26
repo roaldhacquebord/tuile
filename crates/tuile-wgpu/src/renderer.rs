@@ -76,6 +76,14 @@ const OWNED: u32 = 1;
 /// it, so the ground is never bare.
 const REPLACED: u32 = 2;
 
+/// The mark a surface stamps instead, where the ground is cut along its
+/// footprint ([`TileRenderer::set_ground_cut`]). None of the ground is left
+/// under it to fight, so depth decides between them as between any two
+/// things — and it must: [`REPLACED`] gives the surface its pixels whatever
+/// stands in front, and a cliff's overhangs were seen through the snow
+/// slope before it. The mark only keeps the surface's stand-ins out of it.
+const SURFACE: u32 = 4;
+
 /// The pipelines the ground is drawn with: one set a shader module.
 struct Ground {
     pipeline: wgpu::RenderPipeline,
@@ -103,6 +111,8 @@ pub struct TileRenderer {
     dry: Option<Ground>,
     /// Whether a sea is set ([`Self::set_sea`]).
     sea_set: std::sync::atomic::AtomicBool,
+    /// See [`TileRenderer::set_ground_cut`].
+    ground_cut: std::sync::atomic::AtomicBool,
     lines: wgpu::RenderPipeline,
     /// The physical atmosphere: its tables, uniform and sky-view, and when
     /// they are worked out again. See [`TileRenderer::set_sky`].
@@ -186,7 +196,11 @@ impl TileRenderer {
             tuile_atmosphere::gpu::layout(&gpu.device, wgpu::ShaderStages::VERTEX_FRAGMENT, false);
         let sky_air_bgl =
             tuile_atmosphere::gpu::layout(&gpu.device, wgpu::ShaderStages::FRAGMENT, true);
-        let sky_state = crate::sky::Sky::new(&gpu.device, &sky_air_bgl);
+        let mut sky_state = crate::sky::Sky::new(&gpu.device, &sky_air_bgl);
+        // A float target is the scene before the picture: the pass that
+        // reads it rolls the highlights off (`crate::tone`), not the scene's
+        // shaders.
+        sky_state.defers_roll_off = crate::tone::is_scene_format(target_format);
         let ground_air_bg = sky_state
             .atmosphere
             .bind_group(&gpu.device, &ground_air_bgl, false);
@@ -219,7 +233,9 @@ impl TileRenderer {
             Solid,
             /// Neither writes nor tests depth. What is behind everything.
             Backdrop,
-            /// An ancestor standing in for ground that is not its own.
+            /// An ancestor standing in for ground that is not its own, over
+            /// ground it shares with finer tiles. One alone on its ground is
+            /// drawn as `Solid`: see [`TileRenderer::render_fallback`].
             ///
             /// It **tests** depth and never **writes** it, and it is drawn after
             /// the surfaces that own their ground. Testing is what keeps it on
@@ -372,12 +388,15 @@ impl TileRenderer {
                             back: stencil_face(kind),
                             read_mask: match kind {
                                 Pass::Solid | Pass::Layers => REPLACED,
-                                Pass::Fallback | Pass::ReplacingFallback => OWNED | REPLACED,
+                                Pass::Fallback => OWNED | REPLACED,
+                                Pass::ReplacingFallback => OWNED | REPLACED | SURFACE,
                                 Pass::Replacing | Pass::Backdrop => 0,
                             },
                             write_mask: match kind {
                                 Pass::Solid | Pass::Layers => OWNED,
-                                Pass::Replacing | Pass::ReplacingFallback => OWNED | REPLACED,
+                                Pass::Replacing | Pass::ReplacingFallback => {
+                                    OWNED | REPLACED | SURFACE
+                                }
                                 Pass::Backdrop | Pass::Fallback => 0,
                             },
                         },
@@ -591,6 +610,7 @@ impl TileRenderer {
             ground,
             dry,
             sea_set: std::sync::atomic::AtomicBool::new(false),
+            ground_cut: std::sync::atomic::AtomicBool::new(false),
             lines,
             sky: sky_state,
             ground_air_bg,
@@ -804,10 +824,21 @@ impl TileRenderer {
     /// that terrain's triangulation is — which a depth-tested shell did, in
     /// bands of spikes, because a level-2 tile's flat triangles cut a chord
     /// kilometres below the ellipsoid the shell was following.
-    /// Draws ancestors standing in for ground that is not their own.
+    /// Draws ancestors standing in for ground that is not their own, after the
+    /// surfaces that own theirs.
     ///
-    /// **After** the surfaces that own their ground, testing depth and never
-    /// writing it. Both halves matter and each was got wrong once:
+    /// **One that is the only surface on its ground is drawn as ground**: by
+    /// depth, which it writes. That is every ancestor cut to what is missing
+    /// (`tuile_core::stitch::plan_cut`), or with nothing finer drawn within
+    /// it. Nothing is there for it to paint over, and what is behind it must
+    /// be hidden: the mark says which pixels owned ground took, not which
+    /// ground, and an ancestor kept out of all of them let a valley be seen
+    /// through the mountain in front of it, in holes with straight tile edges.
+    ///
+    /// **The others share their ground** with finer tiles (a mesh the stitch
+    /// cannot cut, or a pump that stitches nothing): kept out of every pixel
+    /// owned, testing depth and never writing it. Both halves matter and each
+    /// was got wrong once:
     ///
     /// - drawn with the shell, taking no part in depth, a fallback paints
     ///   through the planet. Not the tile — back-face culling removes that —
@@ -817,28 +848,30 @@ impl TileRenderer {
     /// - writing depth, a fallback blocks the surfaces that own the ground it
     ///   is only borrowing.
     ///
-    /// What this does not fix, said plainly: where a coarse ancestor's surface
-    /// rises *above* the fine tiles under it — which real relief does — it still
-    /// passes `Less` and paints over them. Testing depth cannot express "lose to
-    /// that surface but be occluded by it"; only a per-pixel mark can, and that
-    /// is a stencil the depth format does not currently carry.
+    /// What this does not fix, said plainly: such an ancestor gives way to owned
+    /// ground *behind* it too. Neither depth nor the mark can express "lose to
+    /// that surface, hide this one".
     pub fn render_fallback<'t>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         tiles: impl Iterator<Item = &'t PreparedTile>,
     ) {
+        let ground = self.ground();
+        let (alone, sharing): (Vec<_>, Vec<_>) = tiles.partition(|t| t.alone);
         pass.set_stencil_reference(OWNED);
-        pass.set_pipeline(&self.ground().fallback);
         pass.set_bind_group(0, &self.view_bg, &[]);
         pass.set_bind_group(3, &self.ground_air_bg, &[]);
-        for tile in tiles {
-            pass.set_bind_group(1, &tile.tile_bg, &[]);
-            for mesh in &tile.meshes {
-                let Some(first) = mesh.material_bgs.first() else {
-                    continue;
-                };
-                pass.set_bind_group(2, first, &[]);
-                draw_mesh(pass, &tile.tile_bg, mesh);
+        for (pipeline, tiles) in [(&ground.pipeline, alone), (&ground.fallback, sharing)] {
+            pass.set_pipeline(pipeline);
+            for tile in tiles {
+                pass.set_bind_group(1, &tile.tile_bg, &[]);
+                for mesh in &tile.meshes {
+                    let Some(first) = mesh.material_bgs.first() else {
+                        continue;
+                    };
+                    pass.set_bind_group(2, first, &[]);
+                    draw_mesh(pass, &tile.tile_bg, mesh);
+                }
             }
         }
     }
@@ -926,6 +959,14 @@ impl TileRenderer {
         }
     }
 
+    /// Whether the ground drawn is cut where the replacing surface stands
+    /// ([`PreparedTile::open_under`] on every tile of it): the two are then
+    /// told apart by depth, the ground in front of the surface hiding it.
+    pub fn set_ground_cut(&self, cut: bool) {
+        self.ground_cut
+            .store(cut, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Draws a surface that replaces the ground where it is drawn: its tiles,
     /// then its stand-ins where none of them reached. Before the ground, so
     /// the ground keeps out of every pixel it took — see `REPLACED`.
@@ -935,7 +976,8 @@ impl TileRenderer {
         tiles: impl Iterator<Item = &'t PreparedTile>,
         fallback: impl Iterator<Item = &'t PreparedTile>,
     ) {
-        pass.set_stencil_reference(OWNED | REPLACED);
+        let cut = self.ground_cut.load(std::sync::atomic::Ordering::Relaxed);
+        pass.set_stencil_reference(if cut { SURFACE } else { OWNED | REPLACED });
         pass.set_bind_group(0, &self.view_bg, &[]);
         pass.set_bind_group(3, &self.ground_air_bg, &[]);
         let tiles: Vec<&PreparedTile> = tiles.collect();
