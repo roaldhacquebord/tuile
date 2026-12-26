@@ -10316,6 +10316,7 @@ dependencies = [
  "gltf",
  "image",
  "libm",
+ "png 0.18.1",
  "reqwest",
  "serde",
  "serde_json",
