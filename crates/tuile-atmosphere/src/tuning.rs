@@ -36,6 +36,7 @@
 use std::fmt;
 
 use crate::aerial::{self, AerialAir};
+use crate::air_defaults::air_default_text;
 use crate::illumination::CameraResponse;
 use crate::params::{self, AtmosphereParams};
 
@@ -70,7 +71,7 @@ const fn knob(
 
 pub const TURBIDITY: Knob = knob(
     "TUILE_AIR_TURBIDITY",
-    "2.0",
+    air_default_text!("medium.aerosol.turbidity"),
     (1.0, 10.0),
     1,
     "the air's optical depth in the green over its molecules' alone (1: no aerosol, 2 a clear day, 4 hazy); not with TUILE_AIR_AOD_550",
@@ -84,140 +85,150 @@ pub const AOD_550: Knob = knob(
 );
 pub const MIE_SCALE_HEIGHT: Knob = knob(
     "TUILE_AIR_MIE_SCALE_HEIGHT",
-    "1200",
+    air_default_text!("medium.aerosol.scale_height_m"),
     (100.0, 8_000.0),
     1,
     "metres over which the aerosols thin by e; the same depth spread lower is denser near the ground and clearer above; below the molecules' scale height",
 );
 pub const MIE_ALBEDO: Knob = knob(
     "TUILE_AIR_MIE_ALBEDO",
-    "0.9 (3.996/4.440)",
+    concat!(air_default_text!("medium.aerosol.single_scattering_albedo"), " (3.996/4.440)"),
     (0.5, 1.0),
     1,
     "the aerosols' single-scattering albedo: the share of what they take that they scatter (brightens the veil) rather than absorb (darkens it)",
 );
 pub const MIE_G: Knob = knob(
     "TUILE_AIR_MIE_G",
-    "0.8",
+    air_default_text!("medium.aerosol.anisotropy"),
     (0.0, 0.95),
     1,
     "the aerosols' anisotropy (Cornette-Shanks g): glow towards the sun against flat haze away from it",
 );
 pub const RAYLEIGH_SCATTERING: Knob = knob(
     "TUILE_AIR_RAYLEIGH_SCATTERING",
-    "5.802e-6,13.558e-6,33.1e-6",
+    air_default_text!("medium.rayleigh.scattering_per_m"),
     (1e-7, 1e-4),
     3,
     "the molecules' scattering at sea level, per metre, red, green, blue: the blue of distance and of the sky (also the viewer's)",
 );
 pub const RAYLEIGH_SCALE_HEIGHT: Knob = knob(
     "TUILE_AIR_RAYLEIGH_SCALE_HEIGHT",
-    "8000",
+    air_default_text!("medium.rayleigh.scale_height_m"),
     (5_000.0, 12_000.0),
     1,
     "metres over which the molecules thin by e (also the viewer's)",
 );
 pub const OZONE_ABSORPTION: Knob = knob(
     "TUILE_AIR_OZONE_ABSORPTION",
-    "0.650e-6,1.881e-6,0.085e-6",
+    air_default_text!("medium.ozone.absorption_per_m"),
     (0.0, 1e-5),
     3,
     "ozone's absorption at its densest (25 km), per metre, RGB: the zenith's and the twilight's colour",
 );
 pub const GROUND_ALBEDO: Knob = knob(
     "TUILE_AIR_GROUND_ALBEDO",
-    "0.3",
+    air_default_text!("planet.ground_albedo"),
     (0.0, 1.0),
     1,
     "the ground's mean albedo in the model: the light it sends back into the air, for the air to scatter again",
 );
 pub const EXPOSURE_FOLLOWS: Knob = knob(
     "TUILE_AIR_EXPOSURE_FOLLOWS",
-    "0.75",
+    air_default_text!("camera.exposure_follows"),
     (0.0, 0.95),
     1,
     "of a light brighter than daylight, the share of its difference in stops the auto-exposure makes up",
 );
 pub const NIGHT_DEPTH_EV: Knob = knob(
     "TUILE_AIR_NIGHT_DEPTH_EV",
-    "3.0",
+    air_default_text!("camera.night_depth_ev"),
     (0.5, 8.0),
     1,
     "the scale, in stops, of how much darker a dim light is shown",
 );
 pub const WHITE_ADAPTATION: Knob = knob(
     "TUILE_AIR_WHITE_ADAPTATION",
-    "0.35",
+    air_default_text!("camera.white_adaptation"),
     (0.0, 1.0),
     1,
     "how far the white balance goes towards the light's white (0 none, 1 fully)",
 );
 pub const METER_REFLECTANCE: Knob = knob(
     "TUILE_AIR_METER_REFLECTANCE",
-    "0.18",
+    air_default_text!("camera.meter_reflectance"),
     (0.05, 0.5),
     1,
     "the reflectance the meter takes the scene for; the air's own light is metered as ground that bright, so a higher value counts the haze for less",
 );
 pub const METER_FLOOR: Knob = knob(
     "TUILE_AIR_METER_FLOOR",
-    "1.0",
+    air_default_text!("camera.meter_floor"),
     (1e-3, 1e6),
     1,
     "the floor of the meter's log-average luminance, in units of the night floor's light: under it every part of the frame counts as dark as any other",
 );
 pub const VEIL_BOUND: Knob = knob(
     "TUILE_AIR_VEIL_BOUND",
-    "6.0",
-    (1.0, 100.0),
+    air_default_text!("look.veil_bound"),
+    (0.0, 100.0),
     1,
-    "how many times the light of ground of 0.1 reflectance under it the air's veil may reach (a soft cap)",
+    "how many times the light of ground of 0.1 reflectance under it the air's veil over the ground may reach, softly, where the ground is seen (crate::veil); 0: no bound, the air's whole veil",
+);
+pub const VEIL_RELEASE: Knob = knob(
+    "TUILE_AIR_VEIL_RELEASE",
+    air_default_text!("look.veil_release"),
+    (0.01, 100.0),
+    1,
+    "the power p of the share of the veil's bound let go, 1 - T^p, T what the air lets through of the ground (crate::veil); 1: the share the air hides",
 );
 pub const MARCH_STEPS: Knob = knob(
     "TUILE_AIR_MARCH_STEPS",
-    "12",
+    air_default_text!("look.march_steps", 0),
     (4.0, 64.0),
     1,
     "steps of the march through the air between the eye and the ground, under 10 km (accuracy, not look)",
 );
 pub const MARCH_STEPS_HIGH: Knob = knob(
     "TUILE_AIR_MARCH_STEPS_HIGH",
-    "24",
+    air_default_text!("look.march_steps", 1),
     (4.0, 128.0),
     1,
     "the same, from over 10 km",
 );
 pub const REFLECTANCE: Knob = knob(
     "TUILE_AIR_REFLECTANCE",
-    "6.5 (0.7 for imagery read as stored)",
+    concat!(air_default_text!("look.reflectance"), " (0.7 for imagery read as stored)"),
     (0.1, 50.0),
     1,
     "the real ground's reflectance an imagery value of one stands for: the air's own light is drawn against ground that bright; higher, a lighter veil",
 );
 pub const VIEWER_MIE_SCATTERING: Knob = knob(
     "TUILE_AIR_VIEWER_MIE_SCATTERING",
-    "21e-6",
+    air_default_text!("viewer.mie_scattering_per_m"),
     (0.0, 1e-3),
     1,
     "the interactive viewer's aerosol scattering at sea level, per metre (the film's: 8.14e-5 at turbidity 2)",
 );
 pub const VIEWER_MIE_G: Knob = knob(
     "TUILE_AIR_VIEWER_MIE_G",
-    "0.76",
+    air_default_text!("viewer.mie_anisotropy"),
     (0.0, 0.95),
     1,
     "the interactive viewer's aerosol anisotropy (the film's: 0.8)",
 );
 pub const VIEWER_STRENGTH: Knob = knob(
     "TUILE_AIR_VIEWER_STRENGTH",
-    "1.0",
+    air_default_text!("viewer.strength"),
     (0.0, 4.0),
     1,
     "what the viewer's optical depth is scaled by; 1 is the physical air",
 );
 pub const LOOK_EXPOSURE_EV: Knob = knob(
     "TUILE_LOOK_EXPOSURE_EV",
-    "1.0 (0.8 for imagery read as stored)",
+    concat!(
+        air_default_text!("look.exposure_ev"),
+        " (0.8 for imagery read as stored)"
+    ),
     (-10.0, 10.0),
     1,
     "the film's exposure, in stops, before the auto-exposure's",
@@ -238,28 +249,49 @@ pub const LOOK_SATURATION: Knob = knob(
 );
 pub const LOOK_SUN_LIGHT: Knob = knob(
     "TUILE_LOOK_SUN_LIGHT",
-    "2.5,2.45,2.3",
+    air_default_text!("look.calibration_sun_rgb"),
     (0.0, 100.0),
     3,
     "the sun the imagery was calibrated under, linear RGB: under the physical air, what a clear day's sun 45° up gives level ground",
 );
 pub const LOOK_SKY_LIGHT: Knob = knob(
     "TUILE_LOOK_SKY_LIGHT",
-    "0.72,0.76,0.8",
+    air_default_text!("look.calibration_sky_rgb"),
     (0.0, 100.0),
     3,
     "the dome the imagery was calibrated under, linear RGB, as the sun",
 );
 pub const LOOK_HIGHLIGHT_KNEE: Knob = knob(
     "TUILE_LOOK_HIGHLIGHT_KNEE",
-    "0.5",
+    air_default_text!("look.highlight_knee"),
     (0.05, 0.95),
     1,
     "the linear luminance where the roll-off of highlights begins",
 );
+pub const LOOK_LOCAL_TONE: Knob = knob(
+    "TUILE_LOOK_LOCAL_TONE",
+    air_default_text!("look.local_tone_strength"),
+    (0.0, 0.9),
+    1,
+    "the local tone's strength k (crate::tone): how far each region of the picture is pulled towards middle grey on top of the global exposure; 0: the global picture",
+);
+pub const LOOK_LOCAL_TONE_CLAMP: Knob = knob(
+    "TUILE_LOOK_LOCAL_TONE_CLAMP",
+    air_default_text!("look.local_tone_clamp"),
+    (0.0, 4.0),
+    1,
+    "the most the local tone raises or lowers a region, in stops",
+);
+pub const LOOK_LOCAL_TONE_LATITUDE: Knob = knob(
+    "TUILE_LOOK_LOCAL_TONE_LATITUDE",
+    air_default_text!("look.local_tone_latitude"),
+    (0.0, 4.0),
+    1,
+    "the stops about middle grey within which the local tone leaves a region nearly alone",
+);
 
 /// Every tuning value, in the order they are documented.
-pub const KNOBS: [Knob; 28] = [
+pub const KNOBS: [Knob; 32] = [
     TURBIDITY,
     AOD_550,
     MIE_SCALE_HEIGHT,
@@ -275,6 +307,7 @@ pub const KNOBS: [Knob; 28] = [
     METER_REFLECTANCE,
     METER_FLOOR,
     VEIL_BOUND,
+    VEIL_RELEASE,
     MARCH_STEPS,
     MARCH_STEPS_HIGH,
     REFLECTANCE,
@@ -287,6 +320,9 @@ pub const KNOBS: [Knob; 28] = [
     LOOK_SUN_LIGHT,
     LOOK_SKY_LIGHT,
     LOOK_HIGHLIGHT_KNEE,
+    LOOK_LOCAL_TONE,
+    LOOK_LOCAL_TONE_CLAMP,
+    LOOK_LOCAL_TONE_LATITUDE,
     // Listed last: a constraint between two, not a value of its own.
     knob(
         "(TUILE_AIR_MIE_SCALE_HEIGHT < TUILE_AIR_RAYLEIGH_SCALE_HEIGHT)",
@@ -334,22 +370,37 @@ pub struct AirTuning {
     pub camera: CameraResponse,
     /// [`VEIL_BOUND`].
     pub veil_bound: f32,
+    /// [`VEIL_RELEASE`].
+    pub veil_release: f32,
     /// [`MARCH_STEPS`] and [`MARCH_STEPS_HIGH`].
     pub march_steps: [u32; 2],
     /// [`LOOK_HIGHLIGHT_KNEE`].
     pub highlight_knee: f32,
+    /// [`LOOK_LOCAL_TONE`], [`LOOK_LOCAL_TONE_CLAMP`] and
+    /// [`LOOK_LOCAL_TONE_LATITUDE`].
+    pub local_tone: crate::tone::LocalTone,
     /// The interactive viewer's air.
     pub viewer: AerialAir,
     pub look: LookTuning,
 }
 
-/// The veil's bound, today's: `resolve.wgsl`'s constant before it was a
-/// uniform.
-pub const DEFAULT_VEIL_BOUND: f32 = 6.0;
+/// The veil's bound: none. Fitted with the release (`crate::veil`) against
+/// Koschmieder's contrast transmittance and the edges a bound adds at
+/// depth steps, the bound goes to nought: the air's whole veil.
+pub const DEFAULT_VEIL_BOUND: f32 = crate::air_defaults::LOOK_VEIL_BOUND;
+/// The power of the bound's release: the share the air hides. Not
+/// identified by the fit (with no bound it changes nothing).
+pub const DEFAULT_VEIL_RELEASE: f32 = crate::air_defaults::LOOK_VEIL_RELEASE;
 /// The march's steps, today's: `hillaire.wgsl`'s constants.
-pub const DEFAULT_MARCH_STEPS: [u32; 2] = [12, 24];
+pub const DEFAULT_MARCH_STEPS: [u32; 2] = crate::air_defaults::LOOK_MARCH_STEPS;
 /// The knee, today's: `present.wgsl`'s constant.
-pub const DEFAULT_HIGHLIGHT_KNEE: f32 = 0.5;
+pub const DEFAULT_HIGHLIGHT_KNEE: f32 = crate::air_defaults::LOOK_HIGHLIGHT_KNEE;
+/// The local tone, as `air-defaults.toml` states it.
+pub const DEFAULT_LOCAL_TONE: crate::tone::LocalTone = crate::tone::LocalTone {
+    strength: crate::air_defaults::LOOK_LOCAL_TONE_STRENGTH,
+    clamp: crate::air_defaults::LOOK_LOCAL_TONE_CLAMP,
+    latitude: crate::air_defaults::LOOK_LOCAL_TONE_LATITUDE,
+};
 
 impl Default for AirTuning {
     /// Today's constants, every one.
@@ -358,8 +409,10 @@ impl Default for AirTuning {
             params: AtmosphereParams::default(),
             camera: CameraResponse::default(),
             veil_bound: DEFAULT_VEIL_BOUND,
+            veil_release: DEFAULT_VEIL_RELEASE,
             march_steps: DEFAULT_MARCH_STEPS,
             highlight_knee: DEFAULT_HIGHLIGHT_KNEE,
+            local_tone: DEFAULT_LOCAL_TONE,
             viewer: AerialAir::default(),
             look: LookTuning::default(),
         }
@@ -466,11 +519,17 @@ impl AirTuning {
             params: p,
             camera,
             veil_bound: f(one(&VEIL_BOUND)?, DEFAULT_VEIL_BOUND),
+            veil_release: f(one(&VEIL_RELEASE)?, DEFAULT_VEIL_RELEASE),
             march_steps: [
                 steps(&MARCH_STEPS, DEFAULT_MARCH_STEPS[0])?,
                 steps(&MARCH_STEPS_HIGH, DEFAULT_MARCH_STEPS[1])?,
             ],
             highlight_knee: f(one(&LOOK_HIGHLIGHT_KNEE)?, DEFAULT_HIGHLIGHT_KNEE),
+            local_tone: crate::tone::LocalTone {
+                strength: f(one(&LOOK_LOCAL_TONE)?, DEFAULT_LOCAL_TONE.strength),
+                clamp: f(one(&LOOK_LOCAL_TONE_CLAMP)?, DEFAULT_LOCAL_TONE.clamp),
+                latitude: f(one(&LOOK_LOCAL_TONE_LATITUDE)?, DEFAULT_LOCAL_TONE.latitude),
+            },
             viewer,
             look,
         })
@@ -631,7 +690,9 @@ mod tests {
             ("TUILE_AIR_GROUND_ALBEDO", "1.5"),
             ("TUILE_AIR_EXPOSURE_FOLLOWS", "1"),
             ("TUILE_AIR_METER_REFLECTANCE", "0"),
-            ("TUILE_AIR_VEIL_BOUND", "0.5"),
+            ("TUILE_AIR_VEIL_BOUND", "-1"),
+            ("TUILE_AIR_VEIL_BOUND", "101"),
+            ("TUILE_AIR_VEIL_RELEASE", "0"),
             ("TUILE_AIR_MARCH_STEPS", "12.5"),
             ("TUILE_AIR_MARCH_STEPS", "2"),
             ("TUILE_AIR_VIEWER_STRENGTH", "-1"),

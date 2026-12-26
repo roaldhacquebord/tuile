@@ -72,13 +72,39 @@ printed. A relief served on this machine (below) needs none.
 | `n` | north up |
 | `?`, `h` | the help: every key and mouse gesture, the output in use (Esc or the key again closes it) |
 | `i` | next imagery layer (the window's `I`) |
-| `a`, Tab | the imagery layers panel: Up/Down, Enter or 1-9 choose, `a`/Tab/Esc close |
+| `a` | the imagery layers panel: Up/Down, Enter or 1-9 choose, `a`/Tab/Esc close |
+| `g` | the 3D Tiles panel: Up/Down, Enter or 1-9 switch a tileset on or off (`*` = on), `g`/Tab/Esc close |
+| `b` | the budget as text: classes against their targets and limits, the levels, the loads and drawn tiles, the compression; `b` again or 1-4 pick the view, Up/Down scroll, Esc closes |
+| `x` | save the engine's frame as a PNG, at the frame's own size (`--captures <dir>`, default `Pictures/Tuile` as the window's snapshots); the path is on the status line for a few seconds |
+| Tab | the next panel: layers, 3D Tiles, budget, none |
 | `m` | the status line: off, compact, full (every stage's p50 and p95); `--stats` sets it at the start |
 | `q`, Esc, Ctrl-C | quit (Esc closes the help first) |
 
 This table is the one the program maps its keys by (`input.rs`, `BINDINGS`): the
 help and `--help` are written from it, and a test holds the mapping and the help
 together.
+
+## 3D Tiles
+
+The tilesets the host offers are listed by the `g` panel, each switched through
+the shared `tileset?asset=<n>&show=on|off` link (so a link on the command line
+does the same). The ones on at the start are those the settings or
+`TUILE_TILESETS` ask for, else those the person left on in the window; the
+terminal reads that choice and never writes it. A tileset's credits join the
+credits rows once its tiles are drawn. In the graphics budget, 3D Tiles share
+the ground's pool: they hold nothing until used, may take up to 35 % of the
+ground's share, and the terrain and imagery floors hold only when the pool is
+contested (`tuile-budget`, `Config::interactive`).
+
+## Budget
+
+`b` shows the graphics budget as text rows under the picture, from the same
+published signals as the window's budget board (`tuile_core::metrics::budget()`;
+the numbers and the judgements, ok / watch / ALERT, are the board's own
+functions in `tuile_ui::budget_text`). The rows are redrawn alone, in one
+synchronized update, when the signals moved and at most every half second: the
+picture is not sent again for them. The legends are in the help (`?`). On exit,
+stderr gets one budget summary line after the stats.
 
 ## Links
 

@@ -327,15 +327,28 @@ pub fn draw_credits(out: &mut Vec<u8>, placed: &Placed, credits: &str) {
     }
 }
 
-/// The imagery layers as the picker lists them.
+/// The title of the imagery layers panel.
+pub const LAYERS_TITLE: &str = "imagery layer: Up Down, 1-9 or Enter choose, a, Tab or Esc close";
+
+/// The title of the 3D Tiles panel.
+pub const TILESETS_TITLE: &str =
+    "3D Tiles (* = on): Up Down, 1-9 or Enter switch, g, Tab or Esc close";
+
+/// A list a panel shows: the imagery layers, or the 3D Tiles tilesets.
 #[derive(Debug, Clone, Copy)]
 pub struct Picker<'a> {
-    /// Each layer's name and attribution.
-    pub layers: &'a [(String, String)],
-    /// The layer drawn.
-    pub current: usize,
-    /// The line under the cursor.
+    /// What the first row says, and the keys.
+    pub title: &'a str,
+    /// Each line's name and what is said of it.
+    pub items: &'a [(String, String)],
+    /// The lines marked: the layer drawn, the tilesets on.
+    pub marked: &'a [usize],
+    /// The line under the cursor; in text (not `numbered`) the first line
+    /// shown.
     pub cursor: usize,
+    /// Whether the lines are choices, numbered and the cursor's reversed;
+    /// else they are text, scrolled to `cursor`.
+    pub numbered: bool,
 }
 
 /// Rows the picker wants: its title and a line a layer.
@@ -352,25 +365,38 @@ pub fn picker_lines(picker: &Picker<'_>, cols: u16, rows: u16) -> Vec<(String, b
         return Vec::new();
     }
     let room = rows - 1;
-    let first = (picker.cursor + 1)
-        .saturating_sub(room)
-        .min(picker.layers.len().saturating_sub(room));
-    let more = if picker.layers.len() > room {
-        format!(" ({} of {})", picker.cursor + 1, picker.layers.len())
+    let last_first = picker.items.len().saturating_sub(room);
+    let first = if picker.numbered {
+        (picker.cursor + 1).saturating_sub(room).min(last_first)
     } else {
-        String::new()
+        picker.cursor.min(last_first)
     };
-    let mut lines = vec![(
-        format!("imagery layer: Up Down, 1-9 or Enter choose, a, Tab or Esc close{more}"),
-        false,
-    )];
-    for (n, (name, attribution)) in picker.layers.iter().enumerate().skip(first).take(room) {
-        let mark = if n == picker.current { '*' } else { ' ' };
-        let text = format!("{mark} {} {name} · {attribution}", n + 1);
+    let more = if picker.items.len() <= room {
+        String::new()
+    } else if picker.numbered {
+        format!(" ({} of {})", picker.cursor + 1, picker.items.len())
+    } else {
+        format!(
+            " (lines {}-{} of {})",
+            first + 1,
+            first + room,
+            picker.items.len()
+        )
+    };
+    let fit = |text: String| -> String {
+        text.chars()
+            .take(usize::from(cols).saturating_sub(1))
+            .collect()
+    };
+    let mut lines = vec![(fit(format!("{}{more}", picker.title)), false)];
+    for (n, (name, attribution)) in picker.items.iter().enumerate().skip(first).take(room) {
+        if !picker.numbered {
+            lines.push((fit(name.clone()), false));
+            continue;
+        }
+        let mark = if picker.marked.contains(&n) { '*' } else { ' ' };
         lines.push((
-            text.chars()
-                .take(usize::from(cols).saturating_sub(1))
-                .collect(),
+            fit(format!("{mark} {} {name} · {attribution}", n + 1)),
             n == picker.cursor,
         ));
     }
@@ -420,6 +446,15 @@ pub fn help_lines(output_name: &str, stats: StatsMode, credits: &str, cols: u16)
     }
     for (label, what) in keys {
         lines.push(format!("{label:<w$}  {what}", w = width.unwrap_or(0)));
+    }
+    lines.push(String::new());
+    lines.push("budget views (b):".to_owned());
+    for legend in tuile_viewer::offscreen::BUDGET_LEGEND {
+        lines.extend(
+            wrap(legend, usize::from(cols.max(4)) - 3)
+                .into_iter()
+                .map(|l| format!("  {l}")),
+        );
     }
     lines.push(String::new());
     lines.push("? or h again closes this page".to_owned());
@@ -524,9 +559,11 @@ mod tests {
     fn the_picker_marks_the_current_layer_and_highlights_the_cursor() {
         let layers = layers(3);
         let picker = Picker {
-            layers: &layers,
-            current: 1,
+            title: LAYERS_TITLE,
+            items: &layers,
+            marked: &[1],
             cursor: 2,
+            numbered: true,
         };
         let lines = picker_lines(&picker, 80, 4);
         assert_eq!(lines.len(), 4);
@@ -538,13 +575,42 @@ mod tests {
     }
 
     #[test]
+    fn text_lines_scroll_from_the_cursor_and_carry_no_numbers() {
+        let lines: Vec<(String, String)> = (0..10)
+            .map(|n| (format!("budget line {n}"), String::new()))
+            .collect();
+        let shown = |cursor| {
+            picker_lines(
+                &Picker {
+                    title: "budget",
+                    items: &lines,
+                    marked: &[],
+                    cursor,
+                    numbered: false,
+                },
+                80,
+                4,
+            )
+        };
+        let top = shown(0);
+        assert_eq!(top[0].0, "budget (lines 1-3 of 10)");
+        assert_eq!(top[1], ("budget line 0".to_owned(), false));
+        assert_eq!(shown(4)[1].0, "budget line 4");
+        // Past the end, the last lines stay in view.
+        assert_eq!(shown(99)[3].0, "budget line 9");
+        assert!(shown(3).iter().all(|(_, hot)| !hot), "no cursor line");
+    }
+
+    #[test]
     fn the_picker_scrolls_to_keep_the_cursor_in_view() {
         let layers = layers(10);
         for cursor in 0..10 {
             let picker = Picker {
-                layers: &layers,
-                current: 0,
+                title: LAYERS_TITLE,
+                items: &layers,
+                marked: &[0],
                 cursor,
+                numbered: true,
             };
             let lines = picker_lines(&picker, 80, 4);
             assert_eq!(lines.len(), 4);

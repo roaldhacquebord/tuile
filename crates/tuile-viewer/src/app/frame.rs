@@ -425,6 +425,23 @@ impl App {
         active
             .renderer
             .draw_atmosphere(&active.gpu, &atmosphere, &sky, wall);
+        // The picture's local tone and the knee its highlights are rolled
+        // off at, where the frame draws one (`tuile_wgpu::TonePath`).
+        active.targets.set_local_tone(
+            &active.gpu,
+            atmosphere.look.local_tone,
+            atmosphere.look.highlight_knee,
+        );
+        // What it holds, off the budget's pool, whenever that changes: the
+        // frame made, the window resized.
+        let bytes = active.targets.local_tone_bytes();
+        if bytes != self.frame_reserved {
+            self.frame_reserved = bytes;
+            super::gestures::Carry::send(
+                self,
+                tuile_core::protocol::ClientMessage::ReserveFrame { bytes },
+            );
+        }
     }
 
     /// The frame's instant, from the scene's clock — after the host, which
@@ -764,6 +781,25 @@ impl App {
             .chain(drawn.fallback.iter())
             .filter(|tile| tile.imagery_source.is_some_and(|source| source != serving))
             .count();
+        // The ground is cut where a tileset says it stands in its place, once
+        // some of it is drawn — with that tileset alone on: another drawn
+        // beside it, over ground that is not cut, would be left to fight that
+        // ground by depth. The backdrop stays whole: behind everything, it is
+        // what shows where the surface has nothing yet.
+        let mut on = self.tilesets.slots.iter().filter(|slot| slot.on);
+        let opening = match (on.next(), on.next()) {
+            (Some(only), None) if !replacing.is_empty() || !replacing_fallback.is_empty() => {
+                only.footprint
+            }
+            _ => None,
+        };
+        for tile in &drawn.backdrop {
+            tile.open_under(&active.gpu, None);
+        }
+        for tile in drawn.exact.iter().chain(drawn.fallback.iter()) {
+            tile.open_under(&active.gpu, opening);
+        }
+        active.renderer.set_ground_cut(opening.is_some());
         // The floor behind the draw set, each tile in its own drape: `resolve`
         // has brought it onto the render origin with everything else.
         let backdrop = crate::backdrop::shell_enabled();
@@ -848,6 +884,10 @@ impl App {
             if layers.shapes {
                 world.borrow().render(pass);
             }
+        };
+        // What is drawn over the picture once it is written: the display's
+        // own, which no exposure touches (`tuile_wgpu::Over`).
+        let over_with = |pass: &mut wgpu::RenderPass<'_>, layers: crate::photo::Layers| {
             if !layers.controls {
                 return;
             }
@@ -867,6 +907,7 @@ impl App {
             controls: true,
         };
         let paint = |pass: &mut wgpu::RenderPass<'_>| paint_with(pass, on_screen);
+        let over = |pass: &mut wgpu::RenderPass<'_>| over_with(pass, on_screen);
         // The overlays' own pass, on the frame's encoder once its pass has
         // closed: the HUD's mode needs a depth attachment the ground never
         // reached, and that is a second pass or nothing. Nothing when no
@@ -918,6 +959,7 @@ impl App {
                     || super::setup::configure(surface, &active.gpu, active.format, active.size),
                     || window.pre_present_notify(),
                     paint,
+                    Some(over),
                     has_after.then_some(after),
                 )
             }
@@ -934,7 +976,7 @@ impl App {
                     &views,
                     |view| renderer.set_view(&gpu.queue, view),
                     clear,
-                    (&paint, has_after.then_some(&after)),
+                    (&paint, &over, has_after.then_some(&after)),
                 );
                 self.render_split.encode = encoding.elapsed();
                 tuile_wgpu::Presented::Yes
@@ -950,6 +992,7 @@ impl App {
                 clear,
                 (
                     |pass: &mut wgpu::RenderPass<'_>| paint_with(pass, layers),
+                    |pass: &mut wgpu::RenderPass<'_>| over_with(pass, layers),
                     (has_after && layers.hud).then_some(after),
                 ),
                 exposure,

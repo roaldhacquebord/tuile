@@ -15,7 +15,7 @@
 //! new-before-old image swap is unchanged: one encoder, one thread.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -30,13 +30,18 @@ use crate::stats::EngineSplit;
 const BEGIN_FRAME: &[u8] = b"\x1b[?2026h";
 const END_FRAME: &[u8] = b"\x1b[?2026l";
 
-/// The layers panel's content, owned: it goes to the writer thread.
+/// A panel's content, owned: it goes to the writer thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picked {
-    /// Each layer's name and attribution.
-    pub layers: Vec<(String, String)>,
-    pub current: usize,
+    /// What the first row says.
+    pub title: String,
+    /// Each line's name and what is said of it.
+    pub items: Vec<(String, String)>,
+    /// The lines marked: the layer drawn, the tilesets on.
+    pub marked: Vec<usize>,
     pub cursor: usize,
+    /// Whether the lines are choices, else text (see `chrome::Picker`).
+    pub numbered: bool,
 }
 
 /// What the terminal is to show next: a finished frame, a redraw of the screen
@@ -58,6 +63,10 @@ pub struct Job {
     pub help_was_up: bool,
     /// Draw the screen even with no new frame.
     pub redraw: bool,
+    /// Draw the panel's rows alone, with nothing of the picture.
+    pub panel_only: bool,
+    /// Save the last frame, as it was sent, as a PNG at this path.
+    pub capture: Option<PathBuf>,
     /// How long the engine took to bring this frame up, from the last hand-over.
     pub engine: Duration,
     pub split: EngineSplit,
@@ -106,6 +115,9 @@ impl Slot {
         let mut dropped = None;
         if let Some(mut old) = state.job.take() {
             job.redraw |= old.redraw;
+            // Rows alone only when nothing else is waiting to be drawn.
+            job.panel_only &= old.panel_only;
+            job.capture = job.capture.take().or(old.capture.take());
             job.help_was_up |= old.help_was_up;
             if job.rgba.is_none() && old.rgba.is_some() {
                 job.rgba = old.rgba.take();
@@ -149,6 +161,7 @@ impl Slot {
 pub struct Writer {
     slot: Arc<Slot>,
     results: Receiver<Result<Option<Done>, String>>,
+    captures: Receiver<Result<PathBuf, String>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -162,15 +175,17 @@ impl Writer {
     ) -> std::io::Result<Self> {
         let slot = Arc::new(Slot::default());
         let (tx, results) = channel();
+        let (captured, captures) = channel();
         let thread = {
             let slot = Arc::clone(&slot);
             std::thread::Builder::new()
                 .name("tuile-terminal-writer".to_owned())
-                .spawn(move || run(&slot, encoder, out, dump, &tx))?
+                .spawn(move || run(&slot, encoder, out, dump, &tx, captured))?
         };
         Ok(Self {
             slot,
             results,
+            captures,
             thread: Some(thread),
         })
     }
@@ -187,6 +202,11 @@ impl Writer {
             done.extend(result?);
         }
         Ok(done)
+    }
+
+    /// The captures saved (the path) or failed (why) since the last call.
+    pub fn captured(&self) -> Vec<Result<PathBuf, String>> {
+        self.captures.try_iter().collect()
     }
 
     /// Ends the thread after the frame it holds, and collects the rest.
@@ -216,6 +236,7 @@ fn run(
     out: impl Write,
     dump: Option<PathBuf>,
     results: &Sender<Result<Option<Done>, String>>,
+    captured: Sender<Result<PathBuf, String>>,
 ) {
     let mut writer = Written {
         encoder,
@@ -225,6 +246,7 @@ fn run(
         last_size: (0, 0),
         dump,
         n: 0,
+        captured,
     };
     while let Some(job) = slot.take() {
         let result = writer.write(job);
@@ -245,9 +267,29 @@ struct Written<W: Write> {
     last_size: (u32, u32),
     dump: Option<PathBuf>,
     n: u64,
+    /// Where the outcome of each capture goes.
+    captured: Sender<Result<PathBuf, String>>,
 }
 
 impl<W: Write> Written<W> {
+    /// The last frame, as it was sent, as a PNG at `path`: the engine's
+    /// pixels at their own size, not the terminal's picture.
+    fn capture(&self, path: &Path) -> Result<PathBuf, String> {
+        if self.last_size == (0, 0) {
+            return Err("no frame has been drawn yet".to_owned());
+        }
+        let frame = Frame {
+            rgba: &self.last,
+            size: self.last_size,
+        };
+        let png = crate::encode::png_of(frame).map_err(|e| e.to_string())?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(path.to_path_buf())
+    }
+
     /// Puts `job` on the terminal. A frame is reported; a redraw alone is not.
     fn write(&mut self, job: Job) -> Result<Option<Done>, String> {
         let began = Instant::now();
@@ -257,6 +299,9 @@ impl<W: Write> Written<W> {
             returned = std::mem::replace(&mut self.last, pixels);
             self.last_size = job.size;
         }
+        if let Some(path) = &job.capture {
+            let _ = self.captured.send(self.capture(path));
+        }
         // Under the help page a frame is only kept, to be drawn when it goes.
         if (job.help && !job.redraw) || (!new_frame && !job.redraw) {
             return Ok(None);
@@ -265,7 +310,11 @@ impl<W: Write> Written<W> {
         self.bytes.clear();
         self.bytes.extend_from_slice(BEGIN_FRAME);
         let mut encoded_size = self.last_size;
-        if job.help {
+        // The panel's rows alone: nothing of the picture, the credits or
+        // the help is written.
+        let panel_only = job.panel_only && !job.help && !new_frame;
+        if panel_only {
+        } else if job.help {
             chrome::draw_help(&mut self.bytes, placed, self.encoder.output(), &job.credits);
         } else if self.last_size != (0, 0) {
             // A new frame goes as it is; a redraw shows the last one at the
@@ -292,19 +341,25 @@ impl<W: Write> Written<W> {
         } else if job.help_was_up {
             chrome::blank_picture(&mut self.bytes, placed);
         }
-        chrome::draw_credits(&mut self.bytes, placed, &job.credits);
+        if !panel_only {
+            chrome::draw_credits(&mut self.bytes, placed, &job.credits);
+        }
         if let Some(picked) = &job.picker {
             chrome::draw_picker(
                 &mut self.bytes,
                 placed,
                 &chrome::Picker {
-                    layers: &picked.layers,
-                    current: picked.current,
+                    title: &picked.title,
+                    items: &picked.items,
+                    marked: &picked.marked,
                     cursor: picked.cursor,
+                    numbered: picked.numbered,
                 },
             );
         }
-        chrome::draw_status(&mut self.bytes, placed, &job.status, &job.report);
+        if !panel_only {
+            chrome::draw_status(&mut self.bytes, placed, &job.status, &job.report);
+        }
         self.bytes.extend_from_slice(END_FRAME);
         let encoded = Instant::now();
         self.out
@@ -395,6 +450,8 @@ mod tests {
             help: false,
             help_was_up: false,
             redraw: false,
+            panel_only: false,
+            capture: None,
             engine: Duration::from_millis(5),
             split: EngineSplit::default(),
             handed,
@@ -550,12 +607,14 @@ mod tests {
             chrome::picker_rows(2),
         );
         job.picker = Some(Picked {
-            layers: vec![
+            title: chrome::LAYERS_TITLE.to_owned(),
+            items: vec![
                 ("Aerial layer".to_owned(), "someone".to_owned()),
                 ("Streets layer".to_owned(), "someone else".to_owned()),
             ],
-            current: 0,
+            marked: vec![0],
             cursor: 1,
+            numbered: true,
         });
         run_jobs(&sink, vec![job]);
         let text = sink.text();
@@ -563,6 +622,77 @@ mod tests {
             text.contains("Aerial layer") && text.contains("Streets layer"),
             "{text:?}"
         );
+    }
+
+    /// A panel's rows alone are written with nothing of the picture, the
+    /// credits or the status in them, and never lose a frame waiting.
+    #[test]
+    fn the_panel_rows_alone_carry_no_picture() {
+        let sink = Sink::default();
+        let now = Instant::now();
+        let mut rows = redraw(now);
+        rows.panel_only = true;
+        rows.placed = Placed::with_panel(
+            Output::ApcGraphics,
+            TerminalSize {
+                cols: 40,
+                rows: 20,
+                pixels: None,
+            },
+            None,
+            StatsMode::Compact,
+            "",
+            chrome::picker_rows(1),
+        );
+        rows.picker = Some(Picked {
+            title: "budget".to_owned(),
+            items: vec![("pressure normal".to_owned(), String::new())],
+            marked: Vec::new(),
+            cursor: 0,
+            numbered: false,
+        });
+        run_jobs(&sink, vec![frame(3, now), rows]);
+        let text = sink.text();
+        assert_eq!(
+            text.matches("a=T").count(),
+            1,
+            "only the frame's picture: {text:?}"
+        );
+        assert!(text.contains("pressure normal"), "{text:?}");
+        assert_eq!(text.matches("redrawn").count(), 0, "no status: {text:?}");
+    }
+
+    /// A capture saves the last frame as it was sent — the engine's
+    /// pixels at their own size — as a PNG, and says where; asked before any
+    /// frame, it says there is none and the thread lives on.
+    #[test]
+    fn a_capture_saves_the_frame_at_its_full_size() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("sub").join("shot.png");
+        let sink = Sink::default();
+        let mut writer =
+            Writer::spawn(Encoder::new(Output::ApcGraphics), sink.clone(), None).expect("thread");
+        let mut early = redraw(Instant::now());
+        early.capture = Some(path.clone());
+        writer.hand_over(early);
+        let wait = |writer: &Writer| loop {
+            let outcomes = writer.captured();
+            if let Some(outcome) = outcomes.into_iter().next() {
+                break outcome;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(wait(&writer).is_err(), "no frame yet");
+        let mut job = frame(2, Instant::now());
+        job.capture = Some(path.clone());
+        writer.hand_over(job);
+        assert_eq!(wait(&writer), Ok(path.clone()));
+        let _ = writer.finish();
+        let decoder = png::Decoder::new(std::io::BufReader::new(
+            std::fs::File::open(&path).expect("the file"),
+        ));
+        let reader = decoder.read_info().expect("a png");
+        assert_eq!((reader.info().width, reader.info().height), (4, 4));
     }
 
     /// Under the help page a frame is kept and nothing is drawn.

@@ -4,6 +4,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod aerial;
+pub mod air_defaults;
 pub mod baked;
 pub mod clock;
 pub mod disc;
@@ -12,6 +13,7 @@ pub mod frame_light;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 pub mod hillaire;
+pub mod horizon;
 pub mod illumination;
 pub mod limb;
 pub mod look;
@@ -25,8 +27,13 @@ pub mod scenes;
 pub mod sky;
 pub mod stars;
 pub mod sun;
+pub mod tone;
+#[cfg(feature = "wgpu")]
+pub mod tone_gpu;
 pub mod towns;
 pub mod tuning;
+pub mod twilight;
+pub mod veil;
 
 pub use aerial::{AerialAir, AerialPerspective, WGSL};
 pub use clock::{ClockSettings, Event, SceneClock, Start};

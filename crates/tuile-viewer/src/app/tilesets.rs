@@ -30,6 +30,9 @@ pub(super) struct Slot {
     pub name: String,
     /// Whether it is meant to be drawn.
     pub on: bool,
+    /// Where it stands in place of the ground: see
+    /// `TilesetChoice::footprint`.
+    pub footprint: Option<tuile_wgpu::Footprint>,
     /// How finely it is refined: 1 unless a scene says
     /// (`crate::surface::options`).
     pub detail: f64,
@@ -68,6 +71,7 @@ impl Tilesets {
                         .find(|(asset, _)| *asset == choice.asset)
                         .map_or(1.0, |&(_, detail)| detail),
                     asset: choice.asset,
+                    footprint: choice.footprint.and_then(tuile_wgpu::Footprint::of),
                     name: choice.name,
                     opening: None,
                     failed: false,
@@ -116,6 +120,16 @@ pub(crate) fn offered_and(
 }
 
 impl App {
+    /// The session's tilesets: asset number, name, and whether on.
+    #[cfg(feature = "offscreen")]
+    pub(crate) fn tileset_list(&self) -> Vec<(i64, String, bool)> {
+        self.tilesets
+            .slots
+            .iter()
+            .map(|slot| (slot.asset, slot.name.clone(), slot.on))
+            .collect()
+    }
+
     /// Draws the tileset `asset` over the globe, or stops drawing it.
     pub(super) fn switch_tileset(&mut self, asset: i64, on: bool) {
         let Some(slot) = self
