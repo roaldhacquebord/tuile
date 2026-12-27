@@ -14,10 +14,11 @@ use crate::need_state::TileNeed;
 use crate::origin::Origin;
 use crate::priority::{PriorityKey, Urgency};
 use crate::sorted::SortedMap;
-use crate::types::{Micros, ResourceId, TileId};
+use crate::tier::Tier;
+use crate::types::{Class, Micros, ResourceId, TileId};
 use crate::Budget;
 
-use super::{Job, Want};
+use super::{Eff, Job, Want};
 
 impl Budget {
     /// Sets `d.view_loading` and `d.view_failing`, once the step's starts
@@ -25,10 +26,11 @@ impl Budget {
     ///
     /// Looks only at what is in flight for the view, at what this step
     /// started or handed over, at what failed, and while an origin is down
-    /// at what waits for it: nothing at rest.
+    /// or a class has no slot left at what waits for it: nothing at rest.
     pub(super) fn say_awaited(
         &mut self,
         now: Micros,
+        eff: &Eff,
         jobs: &[(PriorityKey, Job, Want)],
         wants: Wants<'_>,
         tiles: &SortedMap<TileId, TileNeed>,
@@ -75,6 +77,26 @@ impl Budget {
                 failing |= has_failed;
                 loading |= !has_failed;
             }
+        }
+        // Due, and no slot for it: those that have them may be loads the view
+        // does not wait for, which end. One refused for want of room is not
+        // told apart while they last, and says nothing once they have ended.
+        let is_full = |class: Class| self.in_flight[class] >= eff.quota[class];
+        let no_reads = self.local_reads >= eff.local;
+        let any_full = no_reads || Class::ALL.into_iter().any(is_full);
+        for (key, job, w) in jobs.iter().filter(|_| any_full) {
+            if loading {
+                break;
+            }
+            self.walk(1);
+            let r = key.resource;
+            let class = self.class_of(r, w.class);
+            let is_held = match key.tier {
+                Tier::Stored => no_reads,
+                _ => is_full(class) && !self.origin_holds_back(r, class, now),
+            };
+            let has_failed = || arena.find(r).is_some_and(|s| arena.cold(s).has_failed());
+            loading = *job == Job::Load && is_held && !has_failed() && is_needed(r, w.urgency);
         }
         // Not tried itself yet, for its origin's sake: it is as what the
         // origin was last asked for.
