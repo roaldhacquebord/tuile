@@ -254,6 +254,36 @@ fn the_floor_counts_only_under_ground_not_drawn_yet() {
     assert_eq!(waits(&settle(&mut r)), NOTHING, "drawn with its own tile");
 }
 
+/// The slots of its class are taken by what is loaded ahead of the view, which
+/// keeps them: it is asked for as soon as one is free.
+#[test]
+fn what_waits_for_a_slot_is_loading() {
+    let mut c = Rig::interactive_config();
+    c.max_in_flight[Class::Drape] = 1;
+    let mut r = Rig::new(c);
+    let (a, above) = (t(3, 2, 2), t(2, 1, 1));
+    let mut need = drawn_draped(&[a], 3);
+    need.ancestors.push((above, need_of(above)));
+    r.settle(&need, 20);
+    need.ancestors = vec![(above, draped(above, 2))];
+    assert_eq!(waits(&r.step(&need)), NOTHING, "ahead of the view alone");
+    let ahead: Vec<_> = r.pending.keys().copied().collect();
+    assert_eq!(ahead.len(), 1, "{ahead:?}");
+
+    // Finer imagery for the tile that is drawn.
+    need.drawn = vec![(a, draped(a, 6))];
+    for _ in 0..5 {
+        let d = r.step(&need);
+        assert!(r.pending.keys().eq(&ahead), "{:?}", r.pending);
+        assert_eq!(waits(&d), LOADING);
+    }
+    r.load_where(|_| true);
+    assert_eq!(waits(&r.step(&need)), LOADING, "asked for");
+    let d = r.settle(&need, 20);
+    assert_eq!(waits(&d), NOTHING);
+    assert!(d.stats.converged);
+}
+
 /// An origin that is down is asked for one thing at a time. What waits for its
 /// turn meanwhile, never tried itself, is as the last answers were: failing, or
 /// only late.

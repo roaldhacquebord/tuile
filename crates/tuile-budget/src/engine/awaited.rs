@@ -14,7 +14,8 @@ use crate::need_state::TileNeed;
 use crate::origin::Origin;
 use crate::priority::{PriorityKey, Urgency};
 use crate::sorted::SortedMap;
-use crate::types::{Micros, ResourceId, TileId};
+use crate::tier::Tier;
+use crate::types::{Class, Micros, PerClass, ResourceId, TileId};
 use crate::Budget;
 
 use super::{Job, Want};
@@ -24,11 +25,13 @@ impl Budget {
     /// and deliveries are in `d`. `jobs` is the work it ranked.
     ///
     /// Looks only at what is in flight for the view, at what this step
-    /// started or handed over, at what failed, and while an origin is down
-    /// at what waits for it: nothing at rest.
+    /// started or handed over, at what failed, while an origin is down at
+    /// what waits for it, and while a class has no slot free at what waits
+    /// for one: nothing at rest.
     pub(super) fn say_awaited(
         &mut self,
         now: Micros,
+        quota: &PerClass<u32>,
         jobs: &[(PriorityKey, Job, Want)],
         wants: Wants<'_>,
         tiles: &SortedMap<TileId, TileNeed>,
@@ -97,6 +100,23 @@ impl Budget {
                 failing |= has_failed;
                 loading |= !has_failed;
             }
+        }
+        // Not asked for yet, as others have the slots of its class: their
+        // loads end, and then it is.
+        let is_full = |c| self.in_flight[c] >= quota[c];
+        let queued = (jobs.iter()).filter(|_| Class::ALL.into_iter().any(is_full));
+        for (key, job, w) in queued {
+            if loading {
+                break;
+            }
+            self.walk(1);
+            let r = key.resource;
+            let has_failed = arena.find(r).is_some_and(|s| arena.cold(s).has_failed());
+            loading = *job == Job::Load
+                && !matches!(key.tier, Tier::Stored | Tier::Derived)
+                && !has_failed
+                && is_full(self.class_of(r, w.class))
+                && is_needed(r, w.urgency);
         }
         (d.view_loading, d.view_failing) = (loading, failing);
     }
