@@ -190,10 +190,9 @@ mod tests {
         // The skirt hangs from the edges of the tile that is drawn, as deep
         // as its ancestor's: the surface is the ancestor's, and so is how
         // far it can stand from a neighbour's.
-        assert_eq!(
-            origin.skirt_height,
-            noted.terrain(root, centre).expect("noted").skirt_height
-        );
+        // To a rounding: each is worked out from its own tile's edges.
+        let of_root = noted.terrain(root, centre).expect("noted").skirt_height;
+        assert!((origin.skirt_height - of_root).abs() < 1e-6);
         // A tile cut from a parent nobody noted comes from nowhere known.
         noted.upsampled_terrain(TileCoord::new(9, 1, 1), TileCoord::new(8, 0, 0), centre);
         assert_eq!(noted.terrain(TileCoord::new(9, 1, 1), centre), None);

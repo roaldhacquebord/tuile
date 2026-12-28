@@ -101,14 +101,17 @@ impl GeographicTilingScheme {
         let ny = self.tiles_y(c.level) as f64;
         let tile_w = (2.0 * PI) / nx;
         let tile_h = PI / ny;
-        let west = -PI + c.x as f64 * tile_w;
+        // Every edge from its own index, never from the edge across: the
+        // same line is then the same number for a neighbour and at every
+        // level, and a tile lies within its parent to the last bit.
+        let meridian = |x: u64| -PI + x as f64 * tile_w;
         // TMS: y = 0 is the south edge.
-        let south = -FRAC_PI_2 + c.y as f64 * tile_h;
+        let parallel = |y: u64| -FRAC_PI_2 + y as f64 * tile_h;
         GeoRect {
-            west,
-            south,
-            east: west + tile_w,
-            north: south + tile_h,
+            west: meridian(c.x),
+            south: parallel(c.y),
+            east: meridian(c.x + 1),
+            north: parallel(c.y + 1),
         }
     }
 }
@@ -166,6 +169,29 @@ mod tests {
         }
         assert!((w - parent.west).abs() < 1e-12 && (e - parent.east).abs() < 1e-12);
         assert!((n - parent.north).abs() < 1e-12 && (so - parent.south).abs() < 1e-12);
+    }
+
+    /// Whoever asks whether a tile holds another compares their edges: a
+    /// child a rounding past its parent is not held, and is dressed by a
+    /// far coarser ancestor.
+    #[test]
+    fn a_tile_lies_within_its_parent_to_the_last_bit() {
+        let s = GeographicTilingScheme::default();
+        for level in 1..=20u32 {
+            let (nx, ny) = (s.tiles_x(level), s.tiles_y(level));
+            for k in 0..997u64 {
+                let (x, y) = (k * 7919 % nx, k * 6101 % ny);
+                let r = s.tile_rect(TileCoord::new(level, x, y));
+                let p = s.tile_rect(TileCoord::new(level - 1, x / 2, y / 2));
+                assert!(
+                    r.west >= p.west
+                        && r.east <= p.east
+                        && r.south >= p.south
+                        && r.north <= p.north,
+                    "{level}/{x}/{y}: {r:?} in {p:?}"
+                );
+            }
+        }
     }
 
     #[test]
