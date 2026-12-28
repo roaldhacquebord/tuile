@@ -2339,7 +2339,7 @@ impl<T: TerrainSource + 'static, I: ImageryProvider + 'static> TileLoader
 
     /// The imagery that drapes a terrain tile: the provider's layer, and
     /// the night layer above it when there is one, each reaching as deep as
-    /// its source serves over the tile's latitude.
+    /// its source serves over the tile's latitude and one drape can hold.
     fn drapes(&self, id: TileId) -> Option<DrapeReach> {
         if self.opts.no_imagery {
             return None;
@@ -2349,10 +2349,14 @@ impl<T: TerrainSource + 'static, I: ImageryProvider + 'static> TileLoader
         let lat = 0.5 * (rect.south + rect.north);
         let reach = |lane: Lane, layer: LayerId| {
             let scheme = self.provider(lane).tiling_scheme();
+            // As deep as its mosaic is not coarsened to fit the slots: past
+            // that a drape is not the level it is asked at.
+            let mosaic =
+                scheme.mosaic_at_level(&rect, scheme.maximum_level, self.opts.mosaic_layers());
             LayerReach {
                 layer,
-                max_level: (i64::from(scheme.maximum_level) - self.level_offset(&scheme, lat))
-                    .max(0) as u32,
+                max_level: (i64::from(mosaic.level) - self.level_offset(&scheme, lat)).max(0)
+                    as u32,
             }
         };
         let mut layers = vec![reach(Lane::Source, LayerId(0))];
@@ -3683,6 +3687,39 @@ mod tests {
                     "budget {budget}, level {level} produced {} layers",
                     mosaic.tile_count()
                 );
+            }
+        }
+    }
+
+    /// **A drape is as sharp as its level says.** A level whose mosaic is too
+    /// wide for the slots is made of coarser tiles: a tile that offered it
+    /// would pass that picture off as sharp enough for its children, which
+    /// then never ask for their own.
+    #[test]
+    fn no_level_is_offered_that_the_slots_would_coarsen() {
+        let loader = a_loader(None);
+        loader
+            .opts
+            .imagery_slots
+            .set_from_device_capped(100, raster::MIN_IMAGERY_SLOTS);
+        let most = loader.opts.mosaic_layers();
+        let scheme = loader.imagery.tiling_scheme();
+        for (z, x, y) in [
+            (2, 4, 3),
+            (4, 16, 12),
+            (5, 33, 25),
+            (8, 261, 202),
+            (12, 4193, 3231),
+        ] {
+            let id = TileId::from_terrain(z, x, y);
+            let rect = loader.georect(TileCoord::new(z, x, y));
+            let lat = 0.5 * (rect.south + rect.north);
+            let deepest = loader.drapes(id).expect("draped").layers[0].max_level;
+            assert!(deepest >= z, "{z}/{x}/{y} is left coarser than its ground");
+            for level in 0..=deepest {
+                let asked = loader.provider_level(&scheme, level, lat);
+                let made = scheme.mosaic_at_level(&rect, asked, most).level;
+                assert_eq!(made, asked, "{z}/{x}/{y} at {level}");
             }
         }
     }
