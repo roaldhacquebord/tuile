@@ -1730,6 +1730,61 @@ mod tiers {
         );
     }
 
+    /// A hole that would not fit even in the room of every copy of lower
+    /// urgency takes none of it: given up for a load that then does not
+    /// start, that room goes to the very loads it was taken from, and the
+    /// same copies are released and read again at every step. A tier with
+    /// room for one copy and a half holds a blocker's small one and a
+    /// hole's, both refused the GPU (full of a drawn tile); a second hole
+    /// appears. The blocker's copy stays, and nothing is read twice.
+    #[test]
+    fn a_hole_that_would_not_fit_takes_no_room_from_the_waiting_copies() {
+        let mut c = small(1);
+        c.hard_limit[Class::TerrainMesh] = Bytes(MESH.0 * 3 / 2);
+        c.decoded_target = Bytes(MESH.0 * 3 / 2);
+        let mut r = Rig::new(c);
+        r.dt = Micros::from_millis(16);
+        let (a, b) = (t(3, 0, 0), t(3, 1, 0));
+        let (h, late) = (t(3, 5, 5), t(3, 6, 5));
+        r.settle(&drawn(&[a]), 30);
+        // The size of a copy that is read again is known: the small one's.
+        let small_one = Cost::flat(Bytes(MESH.0 * 2 / 5));
+        let land = |r: &mut Rig, d: &Decisions| {
+            land_at(r, &[(mesh(b), small_one), (mesh(h), est(mesh(h)))]);
+            r.upload(d);
+        };
+        let mut wanted = drawn(&[a]);
+        wanted.blockers.push((b, need(b)));
+        for hole in [None, Some(h)] {
+            wanted.drawn.extend(hole.map(|h| (h, need(h))));
+            for _ in 0..4 {
+                let d = r.step(&wanted);
+                land(&mut r, &d);
+            }
+        }
+        for x in [b, h] {
+            assert!(
+                r.b.resource(mesh(x))
+                    .is_some_and(|v| v.decoded > Bytes::ZERO && v.gpu == Bytes::ZERO),
+                "{x:?} waits decoded: {:?}",
+                r.b.resource(mesh(x))
+            );
+        }
+        wanted.drawn.push((late, need(late)));
+        let (mut released, mut read) = (0, 0);
+        for _ in 0..60 {
+            let d = r.step(&wanted);
+            released += d.release.len();
+            read += d.start.len();
+            land(&mut r, &d);
+        }
+        assert_eq!(
+            (released, read),
+            (0, 0),
+            "{RED}: copies released, and read, in a second of a still view"
+        );
+    }
+
     /// The gate's floor: a decoded tier of zero starts the present need's
     /// loads one at a time — with nothing decoded and nothing in flight,
     /// one starts — and the ground keeps coming: four drawn tiles, the GPU

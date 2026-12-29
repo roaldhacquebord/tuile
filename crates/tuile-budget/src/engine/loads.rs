@@ -882,7 +882,8 @@ impl Budget {
     /// and nothing in flight one copy starts whatever the target, so a
     /// tier smaller than a copy never leaves the view without ground. A
     /// hole or the floor takes the room of the copies of strictly lower
-    /// urgency waiting decoded, lowest value first, until its own fits.
+    /// urgency waiting decoded, lowest value first, until its own fits —
+    /// and none where all of them would not make it fit.
     /// Before that, any start of the present need takes the room of the
     /// deliveries out of every need (`exchange_transit`), as a delivery of
     /// it takes their credit: a copy in transit is held by the gate, and
@@ -936,10 +937,14 @@ impl Budget {
         if w.urgency > Urgency::Hole {
             return false;
         }
+        // Chosen before any is released: room given up for a copy that does
+        // not fit all the same would go to the loads it was taken from.
+        let mut victims = Vec::new();
+        let mut left = used;
         let mut after = None;
-        while !fits(used) {
+        while !fits(left) {
             let Some(k) = self.arena.next_spare(Spare::Present, after.as_ref()) else {
-                break;
+                return false;
             };
             after = Some(k);
             st.work = st.work.saturating_add(1);
@@ -949,6 +954,10 @@ impl Budget {
             if self.arena.urgency(s).is_none_or(|u| u <= w.urgency) {
                 continue;
             }
+            left = left.minus(self.arena.cpu_bytes(s));
+            victims.push(s);
+        }
+        for s in victims {
             let before = self.ledger.decoded;
             self.release_one(s, d, st);
             used = used.minus(before.minus(self.ledger.decoded));
