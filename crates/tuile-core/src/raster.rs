@@ -217,6 +217,10 @@ pub struct TilingScheme {
     pub maximum_level: u32,
 }
 
+/// How far into a tile a rectangle may reach and still only touch it, in tiles: far
+/// more than the rounding of an edge, and far less than a texel.
+const TOUCH: f64 = 1e-6;
+
 impl TilingScheme {
     pub fn web_mercator() -> Self {
         Self {
@@ -337,6 +341,10 @@ impl TilingScheme {
     /// Arithmetic only — no allocation and no iteration, whatever the rectangle
     /// or the level. That matters more than it looks: the range can be
     /// astronomically wide, and anything that walks it pays for every tile.
+    ///
+    /// A tile the rectangle only touches is not in it. Ground on the imagery's own
+    /// grid touches one on every side, and counting them, or some of them as the
+    /// edges happen to round, coarsens its mosaic below that of its neighbours.
     pub fn tile_range(&self, rect: &GeoRect, level: u32) -> (u64, u64, u64, u64) {
         let nw = self.projection.to_normalized(Geodetic {
             lon: rect.west,
@@ -349,13 +357,15 @@ impl TilingScheme {
             height: 0.0,
         });
         let (nx, ny) = self.tiles_at(level);
-        let clamp_tile = |v: f64, n: u64| -> u64 { ((v * n as f64) as u64).min(n - 1) };
-        (
-            clamp_tile(nw.0, nx),
-            clamp_tile(se.0.max(nw.0), nx),
-            clamp_tile(nw.1, ny),
-            clamp_tile(se.1.max(nw.1), ny),
-        )
+        // The first tile that `from` lies in, and the last that `to` does.
+        let covered = |from: f64, to: f64, n: u64| -> (u64, u64) {
+            let first = ((from * n as f64 + TOUCH) as u64).min(n - 1);
+            let past = (to * n as f64 - TOUCH).ceil().max(0.0) as u64;
+            (first, past.saturating_sub(1).clamp(first, n - 1))
+        };
+        let (x0, x1) = covered(nw.0, se.0, nx);
+        let (y0, y1) = covered(nw.1, se.1, ny);
+        (x0, x1, y0, y1)
     }
 
     /// Every tile covering `rect` at `level`, one entry each.
@@ -3227,6 +3237,39 @@ mod tests {
             assert_eq!(Some(&x1), xs.iter().max(), "x1 at z{level}");
             assert_eq!(Some(&y0), ys.iter().min(), "y0 at z{level}");
             assert_eq!(Some(&y1), ys.iter().max(), "y1 at z{level}");
+        }
+    }
+
+    /// Ground on the imagery's own grid touches the tiles around it and lies on none
+    /// of them. Counted, they take the slots of the tiles that are needed, and the
+    /// ground is draped coarser than the ground beside it.
+    #[test]
+    fn ground_on_the_imagerys_grid_is_covered_by_its_own_tiles_alone() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let geo = TilingScheme::geographic().with_levels(0, 22);
+        for level in [1u32, 5, 9, 14, 20] {
+            let (nx, ny) = geo.tiles_at(level);
+            let (w, h) = (TAU / nx as f64, PI / ny as f64);
+            for step in 0..199u64 {
+                // Spread over the whole globe, its edges included.
+                let (x, y) = ((nx - 1) * step / 198, (ny - 1) * (step * 7 % 199) / 198);
+                // As a quadtree of terrain states it: rows from the south.
+                let rect = GeoRect {
+                    west: -PI + x as f64 * w,
+                    south: -FRAC_PI_2 + y as f64 * h,
+                    east: -PI + (x + 1) as f64 * w,
+                    north: -FRAC_PI_2 + (y + 1) as f64 * h,
+                };
+                let row = ny - 1 - y;
+                for deeper in 0..=2 {
+                    let n = 1u64 << deeper;
+                    assert_eq!(
+                        geo.tile_range(&rect, level + deeper),
+                        (x * n, x * n + n - 1, row * n, row * n + n - 1),
+                        "level {level}, tile {x}/{y}, {deeper} deeper"
+                    );
+                }
+            }
         }
     }
 
