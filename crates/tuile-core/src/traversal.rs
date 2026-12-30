@@ -660,6 +660,14 @@ pub struct Config {
     /// to be sticky about, so the bare comparison is used — otherwise every
     /// first frame would select one level finer than every subsequent one.
     pub refine_hysteresis: f64,
+    /// How many pixels a texel of imagery may cover before a finer level is
+    /// needed. Default 1: never stretched, and shrunk to as little as half
+    /// between two levels. More than 0.
+    ///
+    /// For imagery with text in it, a map with names: shrunk, they are too
+    /// small to read. √2 centres it, half a level stretched to half a level
+    /// shrunk. The ground's own detail does not follow it.
+    pub imagery_pixels_per_texel: f64,
     /// Whether to drop tiles no view can see. Off is a diagnostic, not a mode.
     ///
     /// A culled tile is reported *ready* so that it never holds up an ancestor's
@@ -865,6 +873,7 @@ impl Default for Config {
         Self {
             maximum_screen_space_error: 16.0,
             refine_hysteresis: 0.15,
+            imagery_pixels_per_texel: 1.0,
             forbid_holes: true,
             uniform_detail: false,
             uniform_detail_radius: 8.0,

@@ -1666,6 +1666,7 @@ impl State {
     /// and the distance the need carries stay the distance to the eye:
     /// pricing the drapes by depth too was measured in budget_sim to leave a
     /// headset's newly turned-to ground covered eight levels up (P4.1).
+    #[allow(clippy::too_many_arguments)]
     fn need_of(
         host: &Host<'_>,
         steepest: &HashMap<TileId, f64>,
@@ -1673,6 +1674,7 @@ impl State {
         views: &[ViewState],
         by_depth: bool,
         tau: f64,
+        pixels_per_texel: f64,
         tile: TileId,
     ) -> Need {
         let tree = host.tree;
@@ -1738,7 +1740,7 @@ impl State {
                     cos_obliquity,
                     v.focal_px(),
                     reach.texel_l0_m,
-                    1.0,
+                    pixels_per_texel,
                 ) {
                     if footprint.is_none_or(|f| fp.ratio() > f.ratio()) {
                         footprint = Some(fp);
@@ -1785,6 +1787,7 @@ impl State {
     fn need(&mut self, host: &Host<'_>) -> NeedSet {
         let tree = host.tree;
         let tau = self.config.maximum_screen_space_error * f64::from(self.sse_scale_milli) / 1000.0;
+        let pixels = self.config.imagery_pixels_per_texel;
         let blockers: BTreeSet<TileId> = self.out.blockers.iter().copied().collect();
         let mut drawn: BTreeSet<TileId> = self.out.selected.iter().map(|(t, _)| *t).collect();
         for r in &self.out.requests {
@@ -1837,7 +1840,16 @@ impl State {
         let list = |set: &BTreeSet<TileId>, views: &[ViewState]| -> Vec<(TileId, Need)> {
             set.iter()
                 .map(|t| {
-                    let need = Self::need_of(host, &self.steepest, water, views, by_depth, tau, *t);
+                    let need = Self::need_of(
+                        host,
+                        &self.steepest,
+                        water,
+                        views,
+                        by_depth,
+                        tau,
+                        pixels,
+                        *t,
+                    );
                     (*t, need)
                 })
                 .collect()
@@ -1867,9 +1879,9 @@ impl State {
             floor_value,
             |t| tree.parent(t),
             |t| {
-                tree.properties(t)
-                    .has_content
-                    .then(|| Self::need_of(host, &self.steepest, water, &seen, by_depth, tau, t))
+                tree.properties(t).has_content.then(|| {
+                    Self::need_of(host, &self.steepest, water, &seen, by_depth, tau, pixels, t)
+                })
             },
         );
         self.score_predictions(&drawn, &set.candidates);
@@ -4152,6 +4164,22 @@ mod tests {
         Arc<AtomicUsize>,
         Arc<Mutex<Vec<ResourceId>>>,
     ) {
+        draped_session_as(dir, substitutes, compressible, Config::default())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn draped_session_as(
+        dir: &std::path::Path,
+        substitutes: Vec<LayerReach>,
+        compressible: bool,
+        config: Config,
+    ) -> (
+        InProcessStream,
+        GeometryServer,
+        Arc<AtomicU64>,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<ResourceId>>>,
+    ) {
         let tileset = deep_tileset(dir);
         let arena = Arc::new(RwLock::new(tileset));
         let tree: Box<dyn TileTree> = Box::new(TilesetTree::new(Arc::clone(&arena)));
@@ -4174,8 +4202,7 @@ mod tests {
             budget.imagery_over_terrain_cap = 16;
             budget.max_drape_side = 1 << 30;
         }
-        let (stream, server) =
-            in_process_with(tree, loader, Config::default(), budget).expect("budget");
+        let (stream, server) = in_process_with(tree, loader, config, budget).expect("budget");
         (stream, server, epoch, meshes, drapes)
     }
 
@@ -4797,7 +4824,17 @@ mod tests {
         let roots = tree.roots();
         let root = |tag: u8| *roots.iter().find(|r| r.tag() == tag).expect("a root");
         let excess = |tag: u8| {
-            State::need_of(&host, &HashMap::new(), None, &views, true, 16.0, root(tag)).sse_excess
+            State::need_of(
+                &host,
+                &HashMap::new(),
+                None,
+                &views,
+                true,
+                16.0,
+                1.0,
+                root(tag),
+            )
+            .sse_excess
         };
         assert!(
             (excess(one) - excess(four) - 2.0).abs() < 1e-4,
@@ -4846,7 +4883,17 @@ mod tests {
         };
         let views = [BandTree::view(0.0)];
         let excess = |t: u64| {
-            State::need_of(&host, &HashMap::new(), None, &views, true, 16.0, TileId(t)).sse_excess
+            State::need_of(
+                &host,
+                &HashMap::new(),
+                None,
+                &views,
+                true,
+                16.0,
+                1.0,
+                TileId(t),
+            )
+            .sse_excess
         };
         assert_eq!(
             excess(0).to_bits(),
@@ -4887,8 +4934,18 @@ mod tests {
             composite: None,
         };
         let views = [BandTree::view(0.0)];
-        let need =
-            |t: u64| State::need_of(&host, &HashMap::new(), None, &views, true, 16.0, TileId(t));
+        let need = |t: u64| {
+            State::need_of(
+                &host,
+                &HashMap::new(),
+                None,
+                &views,
+                true,
+                16.0,
+                1.0,
+                TileId(t),
+            )
+        };
         let declared = crate::tile_steps::grid_mesh_cost(153).gpu;
         assert_eq!(need(0).mesh_bytes, Some(declared));
         assert!(declared > crate::tile_steps::grid_mesh_cost(77).gpu);
@@ -5088,6 +5145,35 @@ mod tests {
                 item.mesh
             );
         }
+    }
+
+    /// Imagery stretched to two pixels a texel is needed a level coarser on
+    /// every drawn tile, and the ground under it is the same.
+    #[test]
+    fn imagery_that_may_be_stretched_is_needed_coarser() {
+        let needed = |pixels: f64| -> BTreeMap<ResourceId, u32> {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reach = LayerReach {
+                layer: LayerId(0),
+                max_level: 22,
+            };
+            let config = Config {
+                imagery_pixels_per_texel: pixels,
+                ..Config::default()
+            };
+            let (mut stream, server, ..) =
+                draped_session_as(dir.path(), vec![reach], false, config);
+            let mut server = Box::pin(server.run());
+            let mut consumer = Consumer::default();
+            look(&stream, near_view(), 1);
+            assert!(settle(&mut server, &mut stream, &mut consumer));
+            let items = &consumer.draw.items;
+            items.iter().map(|i| (i.mesh, i.drapes[0].need)).collect()
+        };
+        let sharp = needed(1.0);
+        assert!(!sharp.is_empty() && sharp.values().all(|level| *level > 0));
+        let coarser = sharp.iter().map(|(mesh, level)| (*mesh, level - 1));
+        assert_eq!(needed(2.0), coarser.collect());
     }
 
     /// **Display at once, compress what lasts, through the session (CB9).**
