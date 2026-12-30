@@ -38,6 +38,10 @@ pub(crate) struct RawSource {
     #[serde(default)]
     pub collection: Option<String>,
     #[serde(default)]
+    pub depicts: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub fallback: Option<String>,
@@ -63,6 +67,19 @@ pub(crate) struct RawSource {
     // A map service's.
     #[serde(default)]
     pub layers: Option<String>,
+    // A coverage service's.
+    #[serde(default)]
+    pub coverage: Option<String>,
+    #[serde(default)]
+    pub axis_labels: Option<[String; 2]>,
+    #[serde(default)]
+    pub scale_axis_labels: Option<[String; 2]>,
+    // A STAC collection's.
+    #[serde(default)]
+    pub asset_suffix: Option<String>,
+    // A survey's files named by their square.
+    #[serde(default)]
+    pub square_size: Option<f64>,
     // A footprints source's.
     #[serde(default)]
     pub axis_order: Option<String>,
@@ -98,7 +115,14 @@ pub(crate) struct RawSource {
     #[serde(default)]
     pub vertical_datum: Option<String>,
     #[serde(default)]
+    pub vertical_grid: Option<RawVerticalGrid>,
+    #[serde(default)]
     pub elevation_encoding: Option<String>,
+    #[serde(default)]
+    pub elevation_no_data: Option<f32>,
+    #[serde(default)]
+    pub elevation_scale: Option<f32>,
+    pub tile_steps: Option<serde_json::Value>,
 
     // Coverage.
     #[serde(default)]
@@ -163,6 +187,18 @@ pub(crate) struct RawCredential {
 pub(crate) struct RawMeasure {
     pub measure: String,
     pub value_m: f64,
+}
+
+/// A terrain's vertical datum, as a grid of offsets.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawVerticalGrid {
+    pub url: String,
+    pub columns: usize,
+    pub rows: usize,
+    pub bbox: [f64; 4],
+    #[serde(default)]
+    pub no_data: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]

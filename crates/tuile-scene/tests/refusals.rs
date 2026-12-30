@@ -123,7 +123,7 @@ fn unknown_fields_and_parts_not_in_this_version() {
     let e = yaml("scene: 0\nlook:\n  contrst: 1\n");
     assert_eq!(e.path.pointer(), "/look/contrst");
     assert!(matches!(e.kind, ErrorKind::UnknownField { ref field, .. } if field == "contrst"));
-    for part in ["define", "import", "needs"] {
+    for part in ["import", "needs"] {
         let e = yaml(&format!("scene: 0\n{part}: {{}}\n"));
         assert_eq!(e.path.pointer(), format!("/{part}"));
         assert!(matches!(e.kind, ErrorKind::NotInThisVersion { .. }), "{e}");
@@ -183,6 +183,18 @@ fn numbers_outside_the_engines_ranges() {
         "{e}"
     );
     // A key's value, named by its place in the keys.
+    for (stated, at) in [
+        ("own_facing: 1.5", "own_facing"),
+        ("most_gain: 0.9", "most_gain"),
+        ("terminator: 0", "terminator"),
+        ("highlight: [1.1, 0.7]", "highlight/1"),
+        ("wobble: 1", "wobble"),
+    ] {
+        let e = yaml(&format!("scene: 0\nlook:\n  photo_shade: {{ {stated} }}\n"));
+        assert_eq!(e.path.pointer(), format!("/look/photo_shade/{at}"));
+    }
+    let e = yaml("scene: 0\nlook:\n  compensation_ev: 11\n");
+    assert_eq!(e.path.pointer(), "/look/compensation_ev");
     let e = yaml("scene: 0\nlook:\n  contrast: { keys: [[0, 1], [10, 9]] }\n");
     assert_eq!(e.path.pointer(), "/look/contrast/keys/1/1");
     // A channel, named by its index.
@@ -220,9 +232,18 @@ fn expressions_beyond_keys() {
     let e = yaml("scene: 0\nlook:\n  contrast: { keys: [] }\n");
     assert_eq!(e.path.pointer(), "/look/contrast/keys");
     assert_eq!(e.kind, ErrorKind::EmptyKeys);
-    let e = yaml("scene: 0\nlook:\n  contrast: { keys: [[0, 1, 2]] }\n");
+    let e = yaml("scene: 0\nlook:\n  contrast: { keys: [[0, 1, linear, 2]] }\n");
     assert_eq!(e.path.pointer(), "/look/contrast/keys/0");
     assert_eq!(e.kind, ErrorKind::NotAPair);
+    let e = yaml("scene: 0\nlook:\n  contrast: { keys: [[0, 1, 2]] }\n");
+    assert_eq!(e.path.pointer(), "/look/contrast/keys/0/2");
+    assert!(matches!(e.kind, ErrorKind::WrongType { .. }), "{e}");
+    let e = yaml("scene: 0\nlook:\n  contrast: { keys: [[0, 1, bounce]] }\n");
+    assert_eq!(e.path.pointer(), "/look/contrast/keys/0/2");
+    assert!(matches!(e.kind, ErrorKind::UnknownWord { .. }), "{e}");
+    let e = yaml("scene: 0\nlook:\n  contrast: { turn: { from_deg: 0, rate_deg_s: 1 } }\n");
+    assert_eq!(e.path.pointer(), "/look/contrast/turn");
+    assert!(matches!(e.kind, ErrorKind::OperatorNotHere { .. }), "{e}");
     let e = yaml("scene: 0\nlook:\n  contrast: { keys: [[1, 1], [1, 2]] }\n");
     assert_eq!(e.path.pointer(), "/look/contrast/keys/1/0");
     assert_eq!(
@@ -399,11 +420,16 @@ fn scene(body: &str) -> SceneError {
 const POSE: &str = "camera:\n  pose:\n    eye: { lon: 2, lat: 46, height_m: 2000 }\n";
 
 #[test]
-fn a_camera_is_one_pose_in_this_version() {
+fn a_camera_states_a_span() {
     let e = scene("camera: {}\n");
     assert_eq!(e.path.pointer(), "/camera");
-    assert_eq!(e.kind, ErrorKind::Missing { field: "pose" });
-    for later in ["follow", "look_at", "keys", "then", "hand", "clear"] {
+    assert_eq!(
+        e.kind,
+        ErrorKind::Missing {
+            field: "pose` or `follow"
+        }
+    );
+    for later in ["look_at", "keys", "hand"] {
         let e = scene(&format!("camera:\n  {later}: {{}}\n"));
         assert_eq!(e.path.pointer(), format!("/camera/{later}"));
         assert!(matches!(e.kind, ErrorKind::NotInThisVersion { .. }), "{e}");
@@ -448,13 +474,19 @@ fn a_pose_out_of_its_ranges() {
 }
 
 #[test]
-fn a_pace_is_a_constant_that_never_runs_backwards() {
+fn a_pace_never_runs_backwards() {
     let e = scene("time:\n  pace: -1\n");
     assert_eq!(e.path.pointer(), "/time/pace");
     assert!(matches!(e.kind, ErrorKind::OutOfRange { .. }), "{e}");
-    let e = scene("time:\n  pace: { keys: [[0, 1], [10, 60]] }\n");
-    assert_eq!(e.path.pointer(), "/time/pace");
-    assert!(matches!(e.kind, ErrorKind::NotInThisVersion { .. }), "{e}");
+    let e = scene("time:\n  pace: { keys: [[0, 0], [10, 600], [20, 300]] }\n");
+    assert_eq!(e.path.pointer(), "/time/pace/keys/2/1");
+    assert!(matches!(e.kind, ErrorKind::GoesBack { .. }), "{e}");
+    let e = scene("time:\n  pace: { lerp: [1, 2, 0.5] }\n");
+    assert_eq!(e.path.pointer(), "/time/pace/lerp");
+    assert!(
+        matches!(e.kind, ErrorKind::OperatorNotInThisVersion { .. }),
+        "{e}"
+    );
 }
 
 #[test]
@@ -542,10 +574,6 @@ fn layers_are_named_once_and_of_a_kind_this_version_reads() {
     assert!(matches!(e.kind, ErrorKind::NotInThisVersion { .. }), "{e}");
     let e = scene("layers:\n  - { name: a, kind: picture-frame, from: { catalogue: x } }\n");
     assert!(matches!(e.kind, ErrorKind::UnknownWord { .. }), "{e}");
-    let e =
-        scene("layers:\n  - { name: a, kind: imagery, from: { catalogue: x }, opacity: 0.5 }\n");
-    assert_eq!(e.path.pointer(), "/layers/0/opacity");
-    assert!(matches!(e.kind, ErrorKind::NotInThisVersion { .. }), "{e}");
     let e = scene("layers: {}\n");
     assert!(matches!(e.kind, ErrorKind::WrongType { .. }), "{e}");
     let e = scene("layers:\n  - { name: \"a b\", kind: imagery, from: { catalogue: x } }\n");
@@ -582,8 +610,109 @@ fn a_tileset_layer_and_what_it_takes() {
     let e = imagery("detail: 2");
     assert_eq!(e.path.pointer(), "/layers/0/detail");
     assert_eq!(e.kind.code(), "not-for-this-kind");
-    let e = imagery("visible: false");
-    assert!(matches!(e.kind, ErrorKind::NotInThisVersion { .. }), "{e}");
+    let e = imagery("ground: kept");
+    assert_eq!(e.path.pointer(), "/layers/0/ground");
+    assert_eq!(e.kind.code(), "not-for-this-kind");
+}
+
+/// **The first imagery layer is the ground, drawn whole throughout**: it
+/// takes neither an opacity nor a window, which the layers above it take;
+/// an opacity is 0 to 1, a fade at most half its window, and only an
+/// imagery layer fades.
+#[test]
+fn imagery_layers_stack_over_the_ground() {
+    const GROUND: &str = "  - { name: g, kind: imagery, from: { catalogue: g } }\n";
+    let above = |rest: &str| {
+        scene(&format!(
+            "layers:\n{GROUND}  - {{ name: a, kind: imagery, from: {{ catalogue: x }}, {rest} }}\n"
+        ))
+    };
+    let ground = |rest: &str| {
+        scene(&format!(
+            "layers:\n  - {{ name: g, kind: imagery, from: {{ catalogue: g }}, {rest} }}\n"
+        ))
+    };
+    let e = ground("opacity: 0.5");
+    assert_eq!(e.path.pointer(), "/layers/0/opacity");
+    assert_eq!(e.kind.code(), "not-for-the-ground");
+    let e = ground("visible: { from: 2, for_s: 4 }");
+    assert_eq!(e.path.pointer(), "/layers/0/visible");
+    assert_eq!(e.kind.code(), "not-for-the-ground");
+    let e = above("opacity: 1.5");
+    assert_eq!(e.path.pointer(), "/layers/1/opacity");
+    assert!(matches!(e.kind, ErrorKind::OutOfRange { .. }), "{e}");
+    let e = above("opacity: { keys: [[0, 0], [4, -1]] }");
+    assert_eq!(e.path.pointer(), "/layers/1/opacity/keys/1/1");
+    let e = above("visible: { from: 2, for_s: 4, fade_s: 3 }");
+    assert_eq!(e.path.pointer(), "/layers/1/visible/fade_s");
+    assert!(matches!(e.kind, ErrorKind::OutOfRange { .. }), "{e}");
+    let e = above("visible: { near: { ref: walk }, within_m: 10, for_s: 4 }");
+    assert_eq!(e.path.pointer(), "/layers/1/visible/near");
+    assert_eq!(e.kind.code(), "not-for-this-kind");
+    let e = scene("define:\n  peak: { lon: 0, lat: 0, height_m: 9 }\nlayers:\n  - { name: p, kind: text, from: { ref: peak }, text: P, size_ln: 9, colour: \"#ffffff\", visible: { from: 0, for_s: 4, fade_s: 1 } }\n");
+    assert_eq!(e.path.pointer(), "/layers/0/visible/fade_s");
+    assert_eq!(e.kind.code(), "not-for-this-kind");
+    let e = scene("define:\n  peak: { lon: 0, lat: 0, height_m: 9 }\nlayers:\n  - { name: p, kind: text, from: { ref: peak }, text: P, size_ln: 9, colour: \"#ffffff\", opacity: 0.5 }\n");
+    assert_eq!(e.path.pointer(), "/layers/0/opacity");
+    assert_eq!(e.kind.code(), "not-for-this-kind");
+    // A ground not drawn is no ground: the next imagery layer is.
+    let e = scene(&format!(
+        "layers:\n  - {{ name: off, kind: imagery, from: {{ catalogue: o }}, visible: false }}\n{GROUND}  - {{ name: a, kind: imagery, from: {{ catalogue: x }}, opacity: 0.5 }}\n  - {{ name: b, kind: imagery, from: {{ catalogue: y }}, opacity: 2 }}\n"
+    ));
+    assert_eq!(e.path.pointer(), "/layers/3/opacity", "{e}");
+}
+
+#[test]
+fn a_tilesets_ground_is_replaced_or_kept() {
+    let tileset = |rest: &str| {
+        scene(&format!(
+            "layers:\n  - {{ name: trees, kind: tileset, from: {{ catalogue: trees }}, {rest} }}\n"
+        ))
+    };
+    for word in ["covered", "Kept", "standing"] {
+        let e = tileset(&format!("ground: {word}"));
+        assert_eq!(e.path.pointer(), "/layers/0/ground", "{word}");
+        assert!(
+            matches!(e.kind, ErrorKind::UnknownWord { .. }),
+            "{word}: {e}"
+        );
+    }
+    for form in ["true", "[kept]", "2"] {
+        let e = tileset(&format!("ground: {form}"));
+        assert_eq!(e.path.pointer(), "/layers/0/ground", "{form}: {e}");
+    }
+    let e = scene(
+        "layers:\n  - { name: a, kind: tileset, from: { catalogue: a } }\n  \
+         - { name: b, kind: imagery, from: { catalogue: b }, ground: replaced }\n",
+    );
+    assert_eq!(e.path.pointer(), "/layers/1/ground");
+    assert_eq!(e.kind.code(), "not-for-this-kind");
+}
+
+#[test]
+fn an_imagery_layers_pictures_are_a_photograph_or_a_reflectance() {
+    let layer = |kind: &str, rest: &str| {
+        scene(&format!(
+            "layers:\n  - {{ name: a, kind: {kind}, from: {{ catalogue: x }}, {rest} }}\n"
+        ))
+    };
+    for word in ["albedo", "Photograph", "photographs"] {
+        let e = layer("imagery", &format!("pictures: {word}"));
+        assert_eq!(e.path.pointer(), "/layers/0/pictures", "{word}");
+        assert!(
+            matches!(e.kind, ErrorKind::UnknownWord { .. }),
+            "{word}: {e}"
+        );
+    }
+    for form in ["true", "[reflectance]", "1"] {
+        let e = layer("imagery", &format!("pictures: {form}"));
+        assert_eq!(e.path.pointer(), "/layers/0/pictures", "{form}: {e}");
+    }
+    for word in ["photograph", "reflectance"] {
+        let e = layer("tileset", &format!("pictures: {word}"));
+        assert_eq!(e.path.pointer(), "/layers/0/pictures", "{word}");
+        assert_eq!(e.kind.code(), "not-for-this-kind", "{word}");
+    }
 }
 
 #[test]

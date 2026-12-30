@@ -252,6 +252,10 @@ pub(crate) const SHOW_TILESETS_KEY: &str = "show_tilesets";
 /// `tuile_viewer`'s `LIGHTING_KEY`.
 pub(crate) const LIGHTING_KEY: &str = "lighting";
 
+/// The key the settings page keeps the sea's switch under: the same as
+/// `tuile_viewer`'s `SEA_KEY`.
+pub(crate) const SEA_KEY: &str = "procedural_sea";
+
 /// The settings page: one secure text field for the credential, under the
 /// key the application reads first, and the choice of how imagery is held on
 /// the GPU — off unless the person picks otherwise, read at launch.
@@ -293,8 +297,8 @@ fn settings_bundle(credential: &Credential, out: &Path) -> anyhow::Result<()> {
         "FooterText".into(),
         text(
             "Imagery held block-compressed on the GPU: a quarter of the memory, \
-             encoded at upload. Auto picks ASTC 4x4 on a phone. Applies at the \
-             next launch.",
+             encoded at upload. Auto picks ASTC 4x4 on a phone. Followed as \
+             you come back to Tuile.",
         ),
     );
     let mut compression = plist::Dictionary::new();
@@ -349,7 +353,7 @@ fn settings_bundle(credential: &Credential, out: &Path) -> anyhow::Result<()> {
         text(
             "The ground lit by the sun and the Moon, seen through the air. \
              Off, the imagery is drawn as it is, for about a quarter of \
-             the GPU's work. Applies at the next launch.",
+             the GPU's work. Followed as you come back to Tuile.",
         ),
     );
     let mut lighting = plist::Dictionary::new();
@@ -360,6 +364,27 @@ fn settings_bundle(credential: &Credential, out: &Path) -> anyhow::Result<()> {
         ("DefaultValue", Boolean(false)),
     ] {
         lighting.insert(key.into(), value);
+    }
+    // The procedural sea: off unless turned on, here or in the menu,
+    // which turns this same switch.
+    let mut sea_group = plist::Dictionary::new();
+    sea_group.insert("Type".into(), text("PSGroupSpecifier"));
+    sea_group.insert("Title".into(), text("Sea"));
+    sea_group.insert(
+        "FooterText".into(),
+        text(
+            "Waves drawn where the terrain says there is water, moving while \
+             they can be seen. Followed as you come back to Tuile.",
+        ),
+    );
+    let mut sea = plist::Dictionary::new();
+    for (key, value) in [
+        ("Type", text("PSToggleSwitchSpecifier")),
+        ("Title", text("Procedural Sea")),
+        ("Key", text(SEA_KEY)),
+        ("DefaultValue", Boolean(false)),
+    ] {
+        sea.insert(key.into(), value);
     }
     let mut root = plist::Dictionary::new();
     root.insert(
@@ -373,6 +398,8 @@ fn settings_bundle(credential: &Credential, out: &Path) -> anyhow::Result<()> {
             Dictionary(tiles),
             Dictionary(lighting_group),
             Dictionary(lighting),
+            Dictionary(sea_group),
+            Dictionary(sea),
         ]),
     );
     Dictionary(root).to_file_xml(settings.join("Root.plist"))?;
@@ -610,8 +637,8 @@ mod tests {
             .filter_map(plist::Value::as_string)
             .collect();
         assert_eq!(values, ["off", "auto", "bc7", "astc"]);
-        // The 3D Tiles and the lighting: each a switch, off by default.
-        for key in [SHOW_TILESETS_KEY, LIGHTING_KEY] {
+        // The 3D Tiles, the lighting and the sea: each a switch, off by default.
+        for key in [SHOW_TILESETS_KEY, LIGHTING_KEY, SEA_KEY] {
             let switch = fields
                 .iter()
                 .filter_map(plist::Value::as_dictionary)
@@ -630,9 +657,26 @@ mod tests {
                 "{key} is off by default"
             );
         }
-        // The viewer reads the switch under the same key.
-        assert!(include_str!("../../tuile-viewer/src/native/settings.rs")
-            .contains("pub(crate) const LIGHTING_KEY: &str = \"lighting\";"));
+        // What the viewer follows as it comes back to the front says so
+        // (`tuile-viewer`'s `settings_page`); the rest, that it waits.
+        for (group, says) in [
+            ("Rendering", "come back to Tuile"),
+            ("Lighting", "come back to Tuile"),
+            ("Sea", "come back to Tuile"),
+            ("3D Tiles", "next launch"),
+        ] {
+            let footer = fields
+                .iter()
+                .filter_map(plist::Value::as_dictionary)
+                .find(|f| f.get("Title").and_then(plist::Value::as_string) == Some(group))
+                .and_then(|f| f.get("FooterText"))
+                .and_then(plist::Value::as_string);
+            assert!(footer.is_some_and(|f| f.contains(says)), "{group}");
+        }
+        // The viewer reads the switches under the same keys.
+        let read = include_str!("../../tuile-viewer/src/host.rs");
+        assert!(read.contains("pub(crate) const LIGHTING_KEY: &str = \"lighting\";"));
+        assert!(read.contains("pub(crate) const SEA_KEY: &str = \"procedural_sea\";"));
         let info = plist::Value::from_file(dir.path().join("Info.plist")).expect("a plist");
         let key = bundled_key("SOME_TOKEN");
         assert!(info.as_dictionary().is_some_and(|d| !d.contains_key(&key)));

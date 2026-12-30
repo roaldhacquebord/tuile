@@ -10,6 +10,8 @@
 //! | `name` | what a person reads |
 //! | `kind` | `imagery`, `map`, `overlay` (drawn above a base), `terrain`, `tileset` (3D Tiles) |
 //! | `collection` | the group it is listed under (STAC `collection`) |
+//! | `depicts` | a raster layer: what its pictures show — `aerial-photograph`, `satellite-image`, `road-map`, `topographic-map`, `shaded-relief`, `night-lights`, `labels` — for a menu to say beside its name |
+//! | `provider` | who publishes the source — `IGN`, `Microsoft Bing` — the first level a menu orders its entries by |
 //! | `description` | text for a reader (STAC `description`) |
 //! | `fallback` | a raster layer: the id of the source drawn where it has nothing, shallower than its first level or outside its box; the host's base layer when absent |
 //! | `content` | a tileset: its 3D Tiles content formats (`b3dm`, `i3dm`, `pnts`, `cmpt`, `glb`, `gltf`), so a host lists one it cannot draw as not yet drawable |
@@ -24,8 +26,15 @@
 //! | `url` | the document a `tilejson`, `quantized-mesh` (`layer.json`) or `3d-tiles` (`tileset.json`) reader starts from; a `tilejson` entry may give `tile_size` for a document that does not |
 //! | `asset` | the asset service's number for the asset |
 //! | `connector`, `options` | a connector's name and its options, text |
-//! | `elevation_encoding` | a terrain read from image tiles (`tile-template`, `tilejson`): `terrarium` or `terrain-rgb`, how a pixel's colour is a height |
+//! | `elevation_encoding` | a terrain read from image tiles (`tile-template`, `tilejson`): `terrarium` or `terrain-rgb`, how a pixel's colour is a height; a terrain read from a map service (`wms`): `float32`, its heights drawn as little-endian 32-bit floats (`format = "image/x-bil;bits=32"`, `crs = 4326`), a survey's |
+//! | `url`, `coverage`, `format`, `service_version`, `axis_labels`, `scale_axis_labels`, `crs` | a coverage service's (`wcs`, a terrain's heights): its address, the coverage asked for, the GeoTIFF's name on that server, `1.0.0` or `2.0.1`; for 2.0.1 the labels it cuts the box on and sizes it by, latitude's then longitude's (`["Lat", "Long"]` unless said; sized by the same unless said); `crs`, the projected system a coverage cut only on its own grid is asked on (EPSG:4326 unless said; its axes then labelled northing's then easting's); with `elevation_encoding = "geotiff"` |
+//! | `template`, `crs`, `square_size`, `url` | a survey's files named by their square (`file-grid`, a terrain's heights): the template of a file's address with its square's south-west corner in kilometres, `{e}` and `{n}` (or metres, `{e_m}` and `{n_m}`), and `{year}` for a survey flown over years; the grid's EPSG code; the side of a square in metres; for `{year}`, the address of the document listing the files, by name or by whole link (the latest of each square read); with `elevation_encoding = "geotiff"`: files GeoTIFF, zipped or not, or text of places and heights, told apart by their bytes |
+//! | `url`, `asset_suffix`, `crs` | a STAC collection's (`stac`, a terrain's heights as files on a projected grid): its `items` endpoint, how the key of the GeoTIFF read ends, the grid's EPSG code (2056, 3035 and 25828 to 25838 read); with `elevation_encoding = "geotiff"` |
+//! | `elevation_no_data` | a `float32` terrain's: the value it draws where it has no height, a hole the relief under it fills |
+//! | `elevation_scale` | a survey's (`float32`, `geotiff`): the metres one unit of its samples is, `0.01` for a survey answering centimetres (1 unless said); its no-data value is the sample's own |
+//! | `tile_steps` | a terrain made from height grids (read from image tiles, or a survey's map service, coverage service or files): the steps along a tile's side, a number for every level or `{ steps, levels = [{ from, to, steps }], sample_spacing_m }` — by level range, and no vertex finer than the survey's sample spacing ([`tuile_core::tile_steps`]); 76 where unstated. A quantized-mesh terrain's tiles have their own vertices and are never resampled: refused there |
 //! | `vertical_datum` | a terrain's: `ellipsoid` (WGS 84 ellipsoidal heights) or `EPSG:<code>` of a vertical reference; required, never guessed |
+//! | `vertical_grid` | a terrain above `EPSG:<code>` other than EGM96's 5773: where its datum's grid of offsets is and how it is laid out — `url`, `columns`, `rows`, `bbox` (the first and last samples' edges, degrees), `no_data`; little-endian `f32`, row 0 to the north ([`tuile_geoid::OffsetGridSource`]); fetched by the host at run time ([`Source::vertical_model`]) |
 //! | `zoom`, `bbox` | the levels served, `[min, max]`; the area covered, `[west, south, east, north]` in degrees (west past east crosses the antimeridian) |
 //! | `licence`, `attribution` | SPDX identifier where one exists; the credit kept on screen |
 //! | `permissions` | `may_store` (kept beyond the response's own cache headers: on disk, offline, in bulk), `may_derive`, `may_mix_with_others`, `may_use_commercially`, `may_prefetch` (asked a little ahead of the view, held in memory and on the GPU for the session, within the budget): `yes`, `no` or `unknown` (the default) |
@@ -41,15 +50,22 @@
 //! ISO 19157.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::date::{read_date, Asked, DateDimension};
+use tuile_core::fetch::TileFetcher;
 use tuile_core::raster::{template_tiling, LevelFormat, TileTemplate, TilingScheme};
 use tuile_core::template::AxisOrder;
-use tuile_core::wms::{GetMap, WmsVersion};
+use tuile_core::tile_steps::TileSteps;
+use tuile_core::wcs::{AxisLabels, GetCoverage, WcsVersion};
+use tuile_core::wms::{GetMap, WmsVersion, FLOAT_GRID_FORMAT};
 use url::Url;
 
-use crate::raw::{RawAccuracy, RawCapture, RawMeasure, RawPermissions, RawSource};
+use crate::raw::{RawAccuracy, RawCapture, RawMeasure, RawPermissions, RawSource, RawVerticalGrid};
 use crate::time::{parse_instant, parse_period, Period};
+use tuile_geoid::{
+    GridFetchError, GridFetcher, OffsetGridSource, VerticalModel, VerticalReference, EGM96_EPSG,
+};
 
 /// What a source gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +108,70 @@ impl Kind {
     }
 }
 
+/// What a raster layer's pictures show: the nature of the map, for a
+/// person choosing among layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depicts {
+    /// Photographs taken from aircraft, orthorectified.
+    AerialPhotograph,
+    /// Images taken from orbit, or a mosaic of them.
+    SatelliteImage,
+    /// A drawn map of roads, places and land use.
+    RoadMap,
+    /// A drawn map of the relief, the land and what stands on it: a
+    /// national survey's, typically.
+    TopographicMap,
+    /// The relief drawn as light and shade, with or without land cover.
+    ShadedRelief,
+    /// The lights of the night side, seen from orbit.
+    NightLights,
+    /// Names and roads alone, drawn over another layer.
+    Labels,
+}
+
+impl Depicts {
+    /// Every value, in the order a menu would group them.
+    pub const ALL: [Self; 7] = [
+        Self::AerialPhotograph,
+        Self::SatelliteImage,
+        Self::RoadMap,
+        Self::TopographicMap,
+        Self::ShadedRelief,
+        Self::NightLights,
+        Self::Labels,
+    ];
+
+    /// The word a document writes.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::AerialPhotograph => "aerial-photograph",
+            Self::SatelliteImage => "satellite-image",
+            Self::RoadMap => "road-map",
+            Self::TopographicMap => "topographic-map",
+            Self::ShadedRelief => "shaded-relief",
+            Self::NightLights => "night-lights",
+            Self::Labels => "labels",
+        }
+    }
+
+    /// What a person reads: lower case, to stand beside a name.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::AerialPhotograph => "aerial photograph",
+            Self::SatelliteImage => "satellite image",
+            Self::RoadMap => "road map",
+            Self::TopographicMap => "topographic map",
+            Self::ShadedRelief => "shaded relief",
+            Self::NightLights => "night lights",
+            Self::Labels => "labels",
+        }
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.word() == text)
+    }
+}
+
 /// The body a source lies on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Body {
@@ -120,6 +200,27 @@ pub enum Reader {
     TileJson { url: Url, tile_size: u32 },
     /// A map service's `GetMap`, asked tile by tile ([`tuile_core::wms`]).
     Wms(GetMap),
+    /// A coverage service's `GetCoverage`, asked box by box for a survey's
+    /// heights ([`tuile_core::wcs`]).
+    Wcs(GetCoverage),
+    /// Files of heights on a projected grid, one a square, listed by a STAC
+    /// collection: its `items` endpoint, how the key of the asset read ends
+    /// (one resolution's GeoTIFF), the grid's EPSG code.
+    Stac {
+        items: Url,
+        asset_suffix: String,
+        crs: u32,
+    },
+    /// Files of heights on a projected grid, one a square, named by a
+    /// template of the square's south-west corner in kilometres (`{e}`,
+    /// `{n}`) — and `{year}`, the files then those the index document at
+    /// `index` lists, the latest of each square.
+    FileGrid {
+        template: String,
+        crs: u32,
+        square_m: f64,
+        index: Option<Url>,
+    },
     /// Capture footprints: polygons with a capture date, as GeoJSON.
     Footprints(FootprintsReader),
     /// Quantized-mesh terrain from its `layer.json`.
@@ -142,6 +243,9 @@ impl Reader {
             Self::TileTemplate(_)
             | Self::TileJson { .. }
             | Self::Wms(_)
+            | Self::Wcs(_)
+            | Self::Stac { .. }
+            | Self::FileGrid { .. }
             | Self::Footprints(_)
             | Self::QuantizedMesh { .. }
             | Self::Tiles3d { .. } => Level::Generic,
@@ -248,6 +352,12 @@ pub enum ElevationEncoding {
     Terrarium,
     /// `−10000 + (R·65536 + G·256 + B) · 0.1` metres.
     TerrainRgb,
+    /// Metres as little-endian 32-bit floats, drawn by a map service for
+    /// any box asked: a survey's grid of heights.
+    Float32,
+    /// Metres as a GeoTIFF's samples, answered by a coverage service for
+    /// any box asked: a survey's grid of heights.
+    GeoTiff,
 }
 
 /// What a terrain's heights are measured from.
@@ -390,6 +500,11 @@ pub struct Source {
     pub body: Body,
     /// The group it is listed under (STAC `collection`).
     pub collection: Option<String>,
+    /// A raster layer: what its pictures show.
+    pub depicts: Option<Depicts>,
+    /// Who publishes it, as a person reads it: what a menu orders its
+    /// entries by first.
+    pub provider: Option<String>,
     /// What a reader should know of it, as text (STAC `description`).
     pub description: Option<String>,
     /// The source drawn where this one has nothing: shallower than its
@@ -407,8 +522,18 @@ pub struct Source {
     pub in_account: bool,
     pub reader: Reader,
     pub vertical_datum: Option<VerticalDatum>,
+    /// A terrain above a national or regional datum: its grid of offsets.
+    pub vertical_grid: Option<OffsetGridSource>,
     /// A terrain read from image tiles: how their colours are heights.
     pub elevation_encoding: Option<ElevationEncoding>,
+    /// What a `float32` terrain draws where it has no height.
+    pub elevation_no_data: Option<f32>,
+    /// The metres one unit of a survey's samples is (1 unless said).
+    pub elevation_scale: Option<f32>,
+    /// A terrain made from height grids: the steps along a tile's side, by
+    /// level, as declared; `None` where the entry says nothing, and the
+    /// reader's default applies.
+    pub tile_steps: Option<TileSteps>,
     pub coverage: Coverage,
     pub licence: String,
     pub attribution: String,
@@ -505,7 +630,37 @@ impl Source {
         }
         let elevation_encoding = read_encoding(kind, &reader, raw.elevation_encoding.as_deref())?;
         check_kind_and_reader(kind, &reader, elevation_encoding.is_some())?;
+        let surveyed = matches!(
+            elevation_encoding,
+            Some(ElevationEncoding::Float32 | ElevationEncoding::GeoTiff)
+        );
+        if raw.elevation_no_data.is_some() && !surveyed {
+            return Err(Fault::at(
+                "elevation_no_data",
+                "only a survey's terrain (float32, geotiff) has a no-data value",
+            ));
+        }
+        match raw.elevation_scale {
+            Some(_) if !surveyed => {
+                return Err(Fault::at(
+                    "elevation_scale",
+                    "only a survey's terrain (float32, geotiff) has a scale",
+                ))
+            }
+            Some(s) if !(s.is_finite() && s > 0.0) => {
+                return Err(Fault::at(
+                    "elevation_scale",
+                    "a scale is a positive number of metres",
+                ))
+            }
+            _ => {}
+        }
+        let tile_steps = read_tile_steps(kind, &reader, raw.tile_steps.clone())?;
         let vertical_datum = read_datum(kind, raw.vertical_datum.as_deref())?;
+        let vertical_grid = raw
+            .vertical_grid
+            .map(|g| read_vertical_grid(vertical_datum, g))
+            .transpose()?;
         if raw.attribution.trim().is_empty() {
             return Err(Fault::at("attribution", "a source credits its owner"));
         }
@@ -518,6 +673,11 @@ impl Source {
             kind,
             body,
             collection: raw.collection.filter(|c| !c.trim().is_empty()),
+            depicts: read_depicts(kind, raw.depicts.as_deref())?,
+            provider: raw
+                .provider
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
             description: raw.description.filter(|d| !d.trim().is_empty()),
             fallback: raw.fallback,
             footprints: raw.footprints,
@@ -525,7 +685,11 @@ impl Source {
             in_account: raw.in_account.unwrap_or(true),
             reader,
             vertical_datum,
+            vertical_grid,
             elevation_encoding,
+            elevation_no_data: raw.elevation_no_data,
+            elevation_scale: raw.elevation_scale,
+            tile_steps,
             coverage: read_coverage(raw.zoom, raw.bbox)?,
             licence: raw.licence,
             attribution: raw.attribution,
@@ -591,6 +755,16 @@ impl Source {
         {
             needs.push(Need::ProjectedGrid(code));
         }
+        let projected = match &self.reader {
+            Reader::Stac { crs, .. } | Reader::FileGrid { crs, .. } => Some(*crs),
+            Reader::Wcs(get) => get.crs,
+            _ => None,
+        };
+        if let Some(crs) = projected {
+            if !PROJECTED_GRIDS_READ.contains(&crs) {
+                needs.push(Need::ProjectedGrid(crs));
+            }
+        }
         if self.body != Body::Earth {
             needs.push(Need::Body(self.body));
         }
@@ -604,22 +778,107 @@ impl Source {
         needs
     }
 
-    /// Whether its heights can be placed by an engine that measures them
-    /// from the WGS 84 ellipsoid and holds no model of any other vertical
-    /// reference: yes for a terrain whose entry says `ellipsoid`, and the
-    /// sentence that says why not otherwise. Never guessed: a terrain
-    /// states its datum ([`Self::vertical_datum`]).
+    /// Whether its heights are already above the WGS 84 ellipsoid, as an
+    /// engine that converts nothing places them: yes for a terrain whose
+    /// entry says `ellipsoid`, and the sentence that says why not otherwise.
+    /// Never guessed: a terrain states its datum ([`Self::vertical_datum`]).
+    /// A host that converts heights reads [`Self::vertical_reference`]
+    /// instead, and makes the conversion with [`Self::vertical_model`].
     pub fn ellipsoidal_heights(&self) -> Result<(), String> {
         match self.vertical_datum {
             Some(VerticalDatum::Ellipsoid) => Ok(()),
             Some(VerticalDatum::Epsg(code)) => Err(format!(
-                "{}: its heights are above EPSG:{code}, and heights are placed above the WGS 84 \
-                 ellipsoid with no model of that reference",
+                "{}: its heights are above EPSG:{code}, not the WGS 84 ellipsoid; they are \
+                 placed only once converted (its vertical model)",
                 self.id
             )),
             None => Err(format!("{}: not a terrain", self.id)),
         }
     }
+
+    /// What its heights are measured from, as a model can be made of it:
+    /// the ellipsoid, the EGM96 geoid (EPSG:5773, no download), or another
+    /// datum by the grid its entry gives (`vertical_grid`). The sentence
+    /// that says why not for a datum given with no grid, or a source that
+    /// is not a terrain.
+    pub fn vertical_reference(&self) -> Result<VerticalReference, String> {
+        match (self.vertical_datum, &self.vertical_grid) {
+            (Some(VerticalDatum::Ellipsoid), _) => Ok(VerticalReference::Ellipsoid),
+            (Some(VerticalDatum::Epsg(EGM96_EPSG)), _) => Ok(VerticalReference::Egm96),
+            (Some(VerticalDatum::Epsg(epsg)), Some(source)) => Ok(VerticalReference::Grid {
+                epsg,
+                source: source.clone(),
+            }),
+            (Some(VerticalDatum::Epsg(code)), None) => Err(format!(
+                "{}: its heights are above EPSG:{code}, and its entry gives no grid of that \
+                 datum (vertical_grid)",
+                self.id
+            )),
+            (None, _) => Err(format!("{}: not a terrain", self.id)),
+        }
+    }
+
+    /// The model that makes its heights ellipsoidal, the datum's grid, if
+    /// it has one, fetched now through the host's `fetcher` — where the
+    /// host keeps its cache.
+    pub async fn vertical_model<F: TileFetcher + ?Sized>(
+        &self,
+        fetcher: Arc<F>,
+    ) -> Result<VerticalModel, String> {
+        let reference = self.vertical_reference()?;
+        VerticalModel::new(&reference, &GridThrough(fetcher))
+            .await
+            .map_err(|e| format!("{}: {e}", self.id))
+    }
+}
+
+/// Any [`TileFetcher`] as the [`GridFetcher`] a vertical model fetches its
+/// grid through.
+pub struct GridThrough<F: ?Sized>(pub Arc<F>);
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+impl<F: TileFetcher + ?Sized> GridFetcher for GridThrough<F> {
+    async fn fetch_grid(&self, url: &Url) -> Result<bytes::Bytes, GridFetchError> {
+        // The error's words withhold every query value (`FetchError`).
+        self.0
+            .fetch(url)
+            .await
+            .map_err(|e| GridFetchError(e.to_string()))
+    }
+}
+
+/// A terrain's `vertical_grid`: only above a datum EGM96 is not, which the
+/// grid is of; its layout checked here, its bytes when it is fetched.
+fn read_vertical_grid(
+    datum: Option<VerticalDatum>,
+    raw: RawVerticalGrid,
+) -> Result<OffsetGridSource, Fault> {
+    match datum {
+        Some(VerticalDatum::Epsg(code)) if code != EGM96_EPSG => {}
+        _ => {
+            return Err(Fault::at(
+                "vertical_grid",
+                "a grid of offsets is given for a terrain above EPSG:<code>, other than EGM96's \
+                 5773, which needs none",
+            ))
+        }
+    }
+    let [west, south, east, north] = raw.bbox;
+    let source = OffsetGridSource {
+        url: url_at("vertical_grid.url", &raw.url)?,
+        columns: raw.columns,
+        rows: raw.rows,
+        west,
+        south,
+        east,
+        north,
+        no_data: raw.no_data,
+    };
+    source
+        .check()
+        .map_err(|e| Fault::at("vertical_grid", e.to_string()))?;
+    Ok(source)
 }
 
 fn check_id(id: &str) -> Result<(), Fault> {
@@ -637,6 +896,24 @@ fn check_id(id: &str) -> Result<(), Fault> {
             format!("{id:?} is not an id: [a-z0-9][a-z0-9._-]*, at most 128"),
         ))
     }
+}
+
+/// What a raster layer shows, where it says: a word of [`Depicts`], and
+/// only on a raster layer.
+fn read_depicts(kind: Kind, text: Option<&str>) -> Result<Option<Depicts>, Fault> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    if !kind.is_raster() {
+        return Err(Fault::at("depicts", "only a raster layer depicts"));
+    }
+    let words: Vec<&str> = Depicts::ALL.iter().map(|d| d.word()).collect();
+    Depicts::read(text).map(Some).ok_or_else(|| {
+        Fault::at(
+            "depicts",
+            format!("{text:?} is not what a map depicts: {}", words.join(", ")),
+        )
+    })
 }
 
 fn read_body(text: Option<&str>) -> Result<Body, Fault> {
@@ -664,6 +941,11 @@ fn fields_given(raw: &RawSource) -> Vec<&'static str> {
         ("tile_size", raw.tile_size.is_some()),
         ("url", raw.url.is_some()),
         ("layers", raw.layers.is_some()),
+        ("coverage", raw.coverage.is_some()),
+        ("axis_labels", raw.axis_labels.is_some()),
+        ("scale_axis_labels", raw.scale_axis_labels.is_some()),
+        ("asset_suffix", raw.asset_suffix.is_some()),
+        ("square_size", raw.square_size.is_some()),
         ("styles", raw.styles.is_some()),
         ("format", raw.format.is_some()),
         ("service_version", raw.service_version.is_some()),
@@ -698,7 +980,7 @@ const WMS_FIELDS: [&str; 8] = [
     "crs",
     "tile_size",
 ];
-const GENERIC_FIELDS: [&str; 12] = [
+const GENERIC_FIELDS: [&str; 17] = [
     "template",
     "level_format",
     "subdomains",
@@ -711,6 +993,11 @@ const GENERIC_FIELDS: [&str; 12] = [
     "format",
     "service_version",
     "transparent",
+    "coverage",
+    "axis_labels",
+    "scale_axis_labels",
+    "asset_suffix",
+    "square_size",
 ];
 
 fn read_reader(raw: &RawSource) -> Result<Reader, Fault> {
@@ -757,6 +1044,38 @@ fn read_reader(raw: &RawSource) -> Result<Reader, Fault> {
             only(&WMS_FIELDS)?;
             read_wms(raw).map(Reader::Wms)
         }
+        "wcs" => {
+            only(&WCS_FIELDS)?;
+            read_wcs(raw).map(Reader::Wcs)
+        }
+        "stac" => {
+            only(&["url", "asset_suffix", "crs"])?;
+            let text = raw
+                .url
+                .as_deref()
+                .ok_or_else(|| Fault::at("url", "a STAC collection is read from its items"))?;
+            let items = url_at("url", text)?;
+            secret_free("url", query_names(text).iter())?;
+            let asset_suffix = raw
+                .asset_suffix
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Fault::at("asset_suffix", "how the key of the file read ends: _2_2056_5728.tif")
+                })?;
+            let crs = raw
+                .crs
+                .ok_or_else(|| Fault::at("crs", "the grid the files lie on is stated, never assumed"))?;
+            Ok(Reader::Stac {
+                items,
+                asset_suffix,
+                crs,
+            })
+        }
+        "file-grid" => {
+            only(&["template", "crs", "square_size", "url"])?;
+            read_file_grid(raw)
+        }
         "feature-service" => {
             only(&["template", "axis_order", "date_property", "resolution_property"])?;
             read_footprints(raw, true).map(Reader::Footprints)
@@ -794,11 +1113,69 @@ fn read_reader(raw: &RawSource) -> Result<Reader, Fault> {
         other => Err(Fault::at(
             "reader",
             format!(
-                "{other:?} is not a reader: tile-template, tilejson, wms, feature-service, geojson, quantized-mesh, 3d-tiles, \
+                "{other:?} is not a reader: tile-template, tilejson, wms, wcs, stac, file-grid, feature-service, geojson, quantized-mesh, 3d-tiles, \
                  asset-service or connector"
             ),
         )),
     }
+}
+
+fn read_file_grid(raw: &RawSource) -> Result<Reader, Fault> {
+    let template = raw.template.clone().ok_or_else(|| {
+        Fault::at(
+            "template",
+            "a survey's files are named by a template of their square: {e}, {n}",
+        )
+    })?;
+    let probe = template
+        .replace("{e}", "1")
+        .replace("{n}", "2")
+        .replace("{e_m}", "1000")
+        .replace("{n_m}", "2000")
+        .replace("{year}", "2020");
+    let km = template.contains("{e}") && template.contains("{n}");
+    let m = template.contains("{e_m}") && template.contains("{n_m}");
+    if !(km || m) || probe.contains('{') || (m && template.contains("{year}")) {
+        return Err(Fault::at(
+            "template",
+            "a file's name holds its square's corner, {e} and {n} in kilometres or {e_m} and \
+             {n_m} in metres, and {year} at most (with kilometres)",
+        ));
+    }
+    url_at("template", &probe)?;
+    secret_free("template", query_names(&probe).iter())?;
+    let crs = raw
+        .crs
+        .ok_or_else(|| Fault::at("crs", "the grid the files lie on is stated, never assumed"))?;
+    let square_m = raw
+        .square_size
+        .filter(|s| s.is_finite() && *s >= 1.0)
+        .ok_or_else(|| Fault::at("square_size", "the side of a file's square, metres"))?;
+    let index = match (raw.url.as_deref(), template.contains("{year}")) {
+        (Some(text), true) => {
+            secret_free("url", query_names(text).iter())?;
+            Some(url_at("url", text)?)
+        }
+        (None, true) => {
+            return Err(Fault::at(
+                "url",
+                "a template naming {year} reads the files an index lists: its address",
+            ))
+        }
+        (Some(_), false) => {
+            return Err(Fault::at(
+                "url",
+                "an index is read only for a template naming {year}",
+            ))
+        }
+        (None, false) => None,
+    };
+    Ok(Reader::FileGrid {
+        template,
+        crs,
+        square_m,
+        index,
+    })
 }
 
 fn read_footprints(raw: &RawSource, service: bool) -> Result<FootprintsReader, Fault> {
@@ -851,6 +1228,91 @@ fn read_footprints(raw: &RawSource, service: bool) -> Result<FootprintsReader, F
         at,
         date_property,
         resolution_property: raw.resolution_property.clone(),
+    })
+}
+
+/// The projected grids a STAC collection's files are read on: those the
+/// terrain crate projects onto (`tuile_terrain::projected::Projection`).
+pub const PROJECTED_GRIDS_READ: [u32; 14] = [
+    2056, 3035, 25828, 25829, 25830, 25831, 25832, 25833, 25834, 25835, 25836, 25837, 25838,
+    // Not a projection: a coverage asked on the geographic grid.
+    4326,
+];
+
+const WCS_FIELDS: [&str; 7] = [
+    "url",
+    "coverage",
+    "format",
+    "service_version",
+    "axis_labels",
+    "scale_axis_labels",
+    "crs",
+];
+
+fn read_wcs(raw: &RawSource) -> Result<GetCoverage, Fault> {
+    let text = raw
+        .url
+        .as_deref()
+        .ok_or_else(|| Fault::at("url", "a coverage service is asked at its address"))?;
+    let service = url_at("url", text)?;
+    secret_free("url", query_names(text).iter())?;
+    let version = raw.service_version.as_deref().unwrap_or_default();
+    let version = WcsVersion::parse(version).ok_or_else(|| {
+        Fault::at(
+            "service_version",
+            format!("{version:?} is not 1.0.0 or 2.0.1"),
+        )
+    })?;
+    let coverage = raw
+        .coverage
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| {
+            Fault::at(
+                "coverage",
+                "a coverage service is asked for a coverage by name",
+            )
+        })?;
+    let format = raw
+        .format
+        .clone()
+        .filter(|f| !f.trim().is_empty())
+        .ok_or_else(|| {
+            Fault::at(
+                "format",
+                "the GeoTIFF's name on that server: image/tiff, GeoTIFF",
+            )
+        })?;
+    let labels = |field: &str, given: &Option<[String; 2]>| -> Result<Option<AxisLabels>, Fault> {
+        match given {
+            None => Ok(None),
+            Some(_) if version == WcsVersion::V1_0_0 => Err(Fault::at(
+                field,
+                "a 1.0.0 request names no axis: it asks a box and a size",
+            )),
+            Some([lat, long]) if lat.trim().is_empty() || long.trim().is_empty() => Err(Fault::at(
+                field,
+                "the latitude's and the longitude's labels, in that order",
+            )),
+            Some([lat, long]) => Ok(Some(AxisLabels {
+                latitude: lat.clone(),
+                longitude: long.clone(),
+            })),
+        }
+    };
+    let axes = labels("axis_labels", &raw.axis_labels)?.unwrap_or_default();
+    let scale_axes =
+        labels("scale_axis_labels", &raw.scale_axis_labels)?.unwrap_or_else(|| axes.clone());
+    Ok(GetCoverage {
+        service,
+        version,
+        coverage,
+        format,
+        axes,
+        scale_axes,
+        // A projected system the coverage is cut on; EPSG:4326 unless
+        // said.
+        crs: raw.crs.filter(|&code| code != 4326),
     })
 }
 
@@ -1086,15 +1548,46 @@ fn read_encoding(
     text: Option<&str>,
 ) -> Result<Option<ElevationEncoding>, Fault> {
     let from_images = matches!(reader, Reader::TileTemplate(_) | Reader::TileJson { .. });
+    let from_service = matches!(reader, Reader::Wms(_));
+    if let Reader::Wcs(_) | Reader::Stac { .. } | Reader::FileGrid { .. } = reader {
+        return match text {
+            Some("geotiff") if kind == Kind::Terrain => Ok(Some(ElevationEncoding::GeoTiff)),
+            _ => Err(Fault::at(
+                "elevation_encoding",
+                "a coverage service or a STAC collection is read for a terrain's heights: geotiff",
+            )),
+        };
+    }
     match text {
         None if kind == Kind::Terrain && from_images => Err(Fault::at(
             "elevation_encoding",
             "a terrain read from image tiles says how a colour is a height: terrarium or terrain-rgb",
         )),
-        None => Ok(None),
-        Some(_) if !(kind == Kind::Terrain && from_images) => Err(Fault::at(
+        None if kind == Kind::Terrain && from_service => Err(Fault::at(
             "elevation_encoding",
-            "only a terrain read from image tiles has an elevation encoding",
+            "a terrain read from a map service says how it draws its heights: float32",
+        )),
+        None => Ok(None),
+        Some(_) if !(kind == Kind::Terrain && (from_images || from_service)) => Err(Fault::at(
+            "elevation_encoding",
+            "only a terrain read from image tiles or a map service has an elevation encoding",
+        )),
+        Some("float32") => match reader {
+            Reader::Wms(get) if get.geographic && get.format == FLOAT_GRID_FORMAT => {
+                Ok(Some(ElevationEncoding::Float32))
+            }
+            Reader::Wms(_) => Err(Fault::at(
+                "elevation_encoding",
+                format!("a float32 terrain is asked as {FLOAT_GRID_FORMAT} on crs 4326"),
+            )),
+            _ => Err(Fault::at(
+                "elevation_encoding",
+                "float32 heights are read from a map service (wms)",
+            )),
+        },
+        Some(_) if from_service => Err(Fault::at(
+            "elevation_encoding",
+            "a map service's heights are float32",
         )),
         Some("terrarium") => Ok(Some(ElevationEncoding::Terrarium)),
         Some("terrain-rgb") => Ok(Some(ElevationEncoding::TerrainRgb)),
@@ -1102,12 +1595,60 @@ fn read_encoding(
     }
 }
 
+/// Whether a source of `kind` read by `reader` is a terrain whose tiles are
+/// made from grids of heights: one read from image tiles. A quantized-mesh
+/// terrain — read from its `layer.json`, the asset service's, a
+/// connector's — has its own vertices.
+fn made_from_grids(kind: Kind, reader: &Reader) -> bool {
+    kind == Kind::Terrain
+        && matches!(
+            reader,
+            Reader::TileTemplate(_)
+                | Reader::TileJson { .. }
+                | Reader::Wms(_)
+                | Reader::Wcs(_)
+                | Reader::Stac { .. }
+                | Reader::FileGrid { .. }
+        )
+}
+
+/// A terrain's `tile_steps`: only a terrain made from height grids
+/// declares them, and the numbers make tiles ([`TileSteps::new`]).
+fn read_tile_steps(
+    kind: Kind,
+    reader: &Reader,
+    written: Option<serde_json::Value>,
+) -> Result<Option<TileSteps>, Fault> {
+    let Some(written) = written else {
+        return Ok(None);
+    };
+    if !made_from_grids(kind, reader) {
+        return Err(Fault::at(
+            "tile_steps",
+            "only a terrain made from height grids lays its own vertices: a quantized-mesh \
+             terrain's tiles have theirs, and they are never resampled",
+        ));
+    }
+    serde_json::from_value(written).map(Some).map_err(|e| {
+        Fault::at(
+            "tile_steps",
+            format!(
+                "{e}: a number of steps for every level, or {{ steps, levels = [{{ from, to, \
+                 steps }}], sample_spacing_m }}"
+            ),
+        )
+    })
+}
+
 fn check_kind_and_reader(kind: Kind, reader: &Reader, encoded: bool) -> Result<(), Fault> {
     let fits = match reader {
         Reader::TileTemplate(_) | Reader::TileJson { .. } => {
             kind.is_raster() || (kind == Kind::Terrain && encoded)
         }
-        Reader::Wms(_) => kind.is_raster(),
+        Reader::Wms(_) => kind.is_raster() || (kind == Kind::Terrain && encoded),
+        Reader::Wcs(_) | Reader::Stac { .. } | Reader::FileGrid { .. } => {
+            kind == Kind::Terrain && encoded
+        }
         Reader::Footprints(_) => kind == Kind::Footprints,
         Reader::QuantizedMesh { .. } => kind == Kind::Terrain,
         Reader::Tiles3d { .. } => kind == Kind::Tileset,

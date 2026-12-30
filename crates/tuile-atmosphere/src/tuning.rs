@@ -167,6 +167,13 @@ pub const METER_FLOOR: Knob = knob(
     1,
     "the floor of the meter's log-average luminance, in units of the night floor's light: under it every part of the frame counts as dark as any other",
 );
+pub const SHOWN_FLOOR: Knob = knob(
+    "TUILE_AIR_SHOWN_FLOOR",
+    air_default_text!("camera.shown_floor"),
+    (1e-4, 1.0),
+    1,
+    "the least brightness, on the picture, of ground lit by the night floor, against noon's, where the camera is exposed for brighter ground in the same frame: a night side beside a day side; an engine before it showed 0.0625",
+);
 pub const VEIL_BOUND: Knob = knob(
     "TUILE_AIR_VEIL_BOUND",
     air_default_text!("look.veil_bound"),
@@ -177,9 +184,9 @@ pub const VEIL_BOUND: Knob = knob(
 pub const VEIL_RELEASE: Knob = knob(
     "TUILE_AIR_VEIL_RELEASE",
     air_default_text!("look.veil_release"),
-    (0.01, 100.0),
+    (0.0, 100.0),
     1,
-    "the power p of the share of the veil's bound let go, 1 - T^p, T what the air lets through of the ground (crate::veil); 1: the share the air hides",
+    "the power p of the share of the veil's bound let go, 1 - T^p, T what the air lets through of the ground (crate::veil); 1: the share the air hides; 0: none, the bound held over the whole of the ground",
 );
 pub const MARCH_STEPS: Knob = knob(
     "TUILE_AIR_MARCH_STEPS",
@@ -232,6 +239,13 @@ pub const LOOK_EXPOSURE_EV: Knob = knob(
     (-10.0, 10.0),
     1,
     "the film's exposure, in stops, before the auto-exposure's",
+);
+pub const LOOK_COMPENSATION_EV: Knob = knob(
+    "TUILE_LOOK_COMPENSATION_EV",
+    "0.0",
+    (-10.0, 10.0),
+    1,
+    "stops a shot is opened by over the camera's own exposure, the ground's photographs with the rest",
 );
 pub const LOOK_CONTRAST: Knob = knob(
     "TUILE_LOOK_CONTRAST",
@@ -291,7 +305,7 @@ pub const LOOK_LOCAL_TONE_LATITUDE: Knob = knob(
 );
 
 /// Every tuning value, in the order they are documented.
-pub const KNOBS: [Knob; 32] = [
+pub const KNOBS: [Knob; 34] = [
     TURBIDITY,
     AOD_550,
     MIE_SCALE_HEIGHT,
@@ -306,6 +320,7 @@ pub const KNOBS: [Knob; 32] = [
     WHITE_ADAPTATION,
     METER_REFLECTANCE,
     METER_FLOOR,
+    SHOWN_FLOOR,
     VEIL_BOUND,
     VEIL_RELEASE,
     MARCH_STEPS,
@@ -315,6 +330,7 @@ pub const KNOBS: [Knob; 32] = [
     VIEWER_MIE_G,
     VIEWER_STRENGTH,
     LOOK_EXPOSURE_EV,
+    LOOK_COMPENSATION_EV,
     LOOK_CONTRAST,
     LOOK_SATURATION,
     LOOK_SUN_LIGHT,
@@ -355,10 +371,18 @@ impl std::error::Error for TuningError {}
 pub struct LookTuning {
     pub reflectance: Option<f32>,
     pub exposure_ev: Option<f32>,
+    pub compensation_ev: Option<f32>,
     pub contrast: Option<f32>,
     pub saturation: Option<f32>,
     pub sun_light: Option<[f32; 3]>,
     pub sky_light: Option<[f32; 3]>,
+    /// How a photograph draped as imagery is shaded, when a host states it:
+    /// no variable of the environment does.
+    pub photo_shade: Option<crate::look::PhotoShade>,
+    /// The ground height the viewer's exposure meter reads over
+    /// ([`crate::SkyLook::metered_over`]), when a host states it: no
+    /// variable of the environment does.
+    pub metered_over: Option<f64>,
 }
 
 /// Every setting of the air, as one host reads it.
@@ -484,6 +508,7 @@ impl AirTuning {
             white_adaptation: f(one(&WHITE_ADAPTATION)?, c.white_adaptation),
             meter_reflectance: one(&METER_REFLECTANCE)?.unwrap_or(c.meter_reflectance),
             meter_floor: one(&METER_FLOOR)?.unwrap_or(c.meter_floor),
+            shown_floor: f(one(&SHOWN_FLOOR)?, c.shown_floor),
         };
         let steps = |k: &Knob, or: u32| -> Result<u32, TuningError> {
             match one(k)? {
@@ -510,10 +535,13 @@ impl AirTuning {
         let look = LookTuning {
             reflectance: one(&REFLECTANCE)?.map(|v| v as f32),
             exposure_ev: one(&LOOK_EXPOSURE_EV)?.map(|v| v as f32),
+            compensation_ev: one(&LOOK_COMPENSATION_EV)?.map(|v| v as f32),
             contrast: one(&LOOK_CONTRAST)?.map(|v| v as f32),
             saturation: one(&LOOK_SATURATION)?.map(|v| v as f32),
             sun_light: three(&LOOK_SUN_LIGHT)?.map(rgb32),
             sky_light: three(&LOOK_SKY_LIGHT)?.map(rgb32),
+            photo_shade: None,
+            metered_over: None,
         };
         Ok(Self {
             params: p,
@@ -610,6 +638,7 @@ mod tests {
             ("TUILE_AIR_WHITE_ADAPTATION", "0.5"),
             ("TUILE_AIR_METER_REFLECTANCE", "0.25"),
             ("TUILE_AIR_METER_FLOOR", "4"),
+            ("TUILE_AIR_SHOWN_FLOOR", "0.0625"),
             ("TUILE_AIR_VEIL_BOUND", "3"),
             ("TUILE_AIR_MARCH_STEPS", "16"),
             ("TUILE_AIR_MARCH_STEPS_HIGH", "32"),
@@ -618,6 +647,7 @@ mod tests {
             ("TUILE_AIR_VIEWER_MIE_G", "0.8"),
             ("TUILE_AIR_VIEWER_STRENGTH", "0.5"),
             ("TUILE_LOOK_EXPOSURE_EV", "0.5"),
+            ("TUILE_LOOK_COMPENSATION_EV", "-0.25"),
             ("TUILE_LOOK_CONTRAST", "1.1"),
             ("TUILE_LOOK_SATURATION", "1.2"),
             ("TUILE_LOOK_SUN_LIGHT", "2,2,2"),
@@ -643,6 +673,7 @@ mod tests {
                 white_adaptation: 0.5,
                 meter_reflectance: 0.25,
                 meter_floor: 4.0,
+                shown_floor: 0.0625,
             }
         );
         assert_eq!((t.veil_bound, t.march_steps), (3.0, [16, 32]));
@@ -663,15 +694,30 @@ mod tests {
             LookTuning {
                 reflectance: Some(5.0),
                 exposure_ev: Some(0.5),
+                compensation_ev: Some(-0.25),
                 contrast: Some(1.1),
                 saturation: Some(1.2),
                 sun_light: Some([2.0; 3]),
                 sky_light: Some([0.5, 0.6, 0.7]),
+                photo_shade: None,
+                metered_over: None,
             }
         );
         // The turbidity, in its own units.
         let t = with(&[("TUILE_AIR_TURBIDITY", "1.5")]).unwrap();
         assert!((t.params.turbidity() - 1.5).abs() < 1e-12);
+    }
+
+    /// The veil an engine drew before the release existed: a bound of six
+    /// held over the whole of the ground, which a release of nought states.
+    #[test]
+    fn a_veil_held_everywhere_can_be_stated() {
+        let t = with(&[
+            ("TUILE_AIR_VEIL_BOUND", "6"),
+            ("TUILE_AIR_VEIL_RELEASE", "0"),
+        ])
+        .expect("a release of nought is a value");
+        assert_eq!((t.veil_bound, t.veil_release), (6.0, 0.0));
     }
 
     #[test]
@@ -690,9 +736,11 @@ mod tests {
             ("TUILE_AIR_GROUND_ALBEDO", "1.5"),
             ("TUILE_AIR_EXPOSURE_FOLLOWS", "1"),
             ("TUILE_AIR_METER_REFLECTANCE", "0"),
+            ("TUILE_AIR_SHOWN_FLOOR", "0"),
+            ("TUILE_AIR_SHOWN_FLOOR", "2"),
             ("TUILE_AIR_VEIL_BOUND", "-1"),
             ("TUILE_AIR_VEIL_BOUND", "101"),
-            ("TUILE_AIR_VEIL_RELEASE", "0"),
+            ("TUILE_AIR_VEIL_RELEASE", "-0.5"),
             ("TUILE_AIR_MARCH_STEPS", "12.5"),
             ("TUILE_AIR_MARCH_STEPS", "2"),
             ("TUILE_AIR_VIEWER_STRENGTH", "-1"),

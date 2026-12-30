@@ -52,6 +52,22 @@ pub struct TapeBake {
     /// ([`crate::substitute`]). `None`: no substitute, and the scene and
     /// its packs are the ones they always were.
     pub substitute: Option<crate::substitute::Substitute>,
+    /// The host's own sources, asked for the terrain and the imagery by
+    /// asset number in place of `ground`'s: a relief made here, an archive.
+    /// A pack is named by those numbers, which are the host's to keep apart
+    /// from any other source's. `None`: `ground`'s.
+    pub sources: Option<crate::SourcesHandle>,
+    /// A relief and an imagery named by their addresses, in place of the
+    /// numbers above ([`crate::addressed`]): what a scene names by `url`,
+    /// by `tiles` or by a catalogue entry. Each is asked for by a number of
+    /// its own, which names the packs. Nothing: the bake is the one it
+    /// always was.
+    pub addressed: crate::addressed::Addressed,
+    /// Ground refined to a stated error whatever its distance
+    /// ([`tuile_core::traversal::DetailArea`]): a building the terrain's
+    /// errors take for smooth ground. Empty: the scene and its packs are the
+    /// ones they always were.
+    pub detail: Vec<tuile_core::traversal::DetailArea>,
 }
 
 impl TapeBake {
@@ -67,6 +83,15 @@ impl TapeBake {
             return Err(format!("{} holds no camera frames", path.display()));
         }
         Ok(poses)
+    }
+
+    /// The cameras of a film of `fps` pictures a second from the tape at
+    /// `path`: a recorded session's at the speed it was flown, any other
+    /// tape's frame for frame ([`tuile_tape::film`]).
+    pub fn film_poses_of(path: &Path, fps: u32) -> Result<tuile_tape::film::FilmCameras, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        tuile_tape::film::cameras(&bytes, fps)
+            .map_err(|e| format!("opening {}: {e}", path.display()))
     }
 
     /// The tile store's layers its sources need declared.
@@ -94,6 +119,22 @@ impl TapeBake {
                 layers.push(def);
             }
         }
+        // The addressed relief's and imagery's, each under its number.
+        let addressed = [
+            self.addressed
+                .terrain_asset()
+                .map(crate::addressed::terrain_layer),
+            self.addressed
+                .imagery
+                .as_ref()
+                .zip(self.addressed.imagery_asset())
+                .map(|(layer, asset)| template_def(layer, crate::source_namespace(asset), None)),
+        ];
+        for def in addressed.into_iter().flatten() {
+            if layers.iter().all(|l| l.name != def.name) {
+                layers.push(def);
+            }
+        }
         layers
     }
 
@@ -116,7 +157,26 @@ impl TapeBake {
 
     /// Whether a bake of it needs an ion token.
     pub fn needs_token(&self) -> bool {
-        self.ground.needs_token()
+        let addressed = &self.addressed;
+        let both = addressed.terrain.is_some() && addressed.imagery.is_some();
+        self.sources.is_none() && self.ground.needs_token() && !both
+    }
+
+    /// The relief this bake's ground is made of, read at `level` under each
+    /// of `places` (longitude and latitude, degrees):
+    /// [`tuile_terrain::heights_at`] of its own terrain source. What a
+    /// camera held over its ground is worked out from, before it is baked.
+    pub async fn relief(
+        &self,
+        level: u32,
+        places: &[[f64; 2]],
+    ) -> Result<Vec<Option<f64>>, String> {
+        let source = crate::globe::relief_source(&self.config())
+            .await
+            .map_err(|e| e.to_string())?;
+        tuile_terrain::heights_at(source.as_ref(), level, places)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// The globe as this bake sets it, before a session is opened on it.
@@ -127,6 +187,7 @@ impl TapeBake {
         if let Some(sse) = self.sse {
             config.session.traversal.maximum_screen_space_error = sse;
         }
+        config.session.traversal.detail_areas = self.detail.clone();
         if let Some(id) = self.terrain {
             config.terrain_asset_id = id;
         }
@@ -159,6 +220,10 @@ impl TapeBake {
                 crate::open::OpenSources::new(self.cache_dir.clone()),
             )));
         }
+        if let Some(sources) = &self.sources {
+            config.sources = Some(sources.clone());
+        }
+        self.address(&mut config);
         // The far tiles' substitute and its rule, set before the digest.
         if let Some(substitute) = &self.substitute {
             config = config.with_substitute(substitute.source.clone(), substitute.rule());
@@ -181,6 +246,39 @@ impl TapeBake {
                 )),
             });
         config
+    }
+
+    /// The relief and the imagery named by their addresses, in place of
+    /// those `config` names, each by its number; what they do not name is
+    /// asked of the sources `config` already has, or of ion's.
+    fn address(&self, config: &mut GlobeConfig) {
+        use crate::addressed::{AddressedSources, Under};
+        let addressed = &self.addressed;
+        if addressed.is_nothing() {
+            return;
+        }
+        if let Some(asset) = addressed.terrain_asset() {
+            config.terrain_asset_id = asset;
+        }
+        if let Some(asset) = addressed.imagery_asset() {
+            config.imagery_asset_id = Some(asset);
+        }
+        let under = match &config.sources {
+            Some(host) => Under::Host(std::sync::Arc::clone(&host.0)),
+            None => Under::Ion(self.token.clone()),
+        };
+        // An open imagery over ion's relief keeps its own sources.
+        let open_imagery = config
+            .imagery_sources
+            .take()
+            .filter(|_| addressed.imagery.is_none());
+        let addressed = AddressedSources::new(
+            addressed.clone(),
+            under,
+            self.cache_dir.clone(),
+            open_imagery.map(|handle| handle.0),
+        );
+        config.sources = Some(crate::globe::SourcesHandle(std::sync::Arc::new(addressed)));
     }
 
     /// The tile store's layers this bake's tiles live in: the terrain's, and
@@ -404,10 +502,24 @@ impl TapeBake {
 fn template_layer(
     substitute: &crate::substitute::Substitute,
 ) -> Option<tuile_tile_server::LayerDef> {
-    use tuile_tile_server::{Grid, LayerDef};
     let crate::globe::SubstituteSource::Template(layer) = &substitute.source else {
         return None;
     };
+    Some(template_def(
+        layer,
+        layer.namespace(),
+        substitute.attribution.clone(),
+    ))
+}
+
+/// The tile store's layer of a template's tiles, kept under `name`: its
+/// grid, its tiles' type as its template's extension says it, its credit.
+fn template_def(
+    layer: &tuile_native_fetchers::template::TemplateLayer,
+    name: String,
+    attribution: Option<String>,
+) -> tuile_tile_server::LayerDef {
+    use tuile_tile_server::{Grid, LayerDef};
     let path = layer.template.split(['?', '#']).next().unwrap_or_default();
     let (tile_type, content_type) = match path.rsplit('.').next() {
         Some("webp") => ("webp", "image/webp"),
@@ -415,8 +527,8 @@ fn template_layer(
         Some("jpg" | "jpeg") => ("jpeg", "image/jpeg"),
         _ => ("other", "application/octet-stream"),
     };
-    Some(LayerDef {
-        name: layer.namespace(),
+    LayerDef {
+        name,
         grid: if layer.geographic {
             Grid::Geographic
         } else {
@@ -430,9 +542,9 @@ fn template_layer(
         index: false,
         // The source's own terms.
         licence: None,
-        attribution: substitute.attribution.clone(),
+        attribution,
         derived_from: None,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -462,7 +574,26 @@ mod tests {
             night_lights: None,
             night: Default::default(),
             substitute: None,
+            sources: None,
+            addressed: Default::default(),
+            detail: Vec::new(),
         }
+    }
+
+    /// **A detail area is part of what a pack is the bake of**: a scene
+    /// with one is another, and one without names what it always named.
+    #[test]
+    fn a_detail_area_names_another_scene() {
+        let detailed = TapeBake {
+            detail: vec![tuile_core::traversal::DetailArea::around(
+                0.1418, 42.9366, 2935.0, 250.0, 0.0, 4096,
+            )],
+            ..bake()
+        };
+        assert_ne!(detailed.scene(), bake().scene());
+        let traversal = detailed.config().session.traversal;
+        assert_eq!(traversal.detail_areas, detailed.detail);
+        assert!(bake().config().session.traversal.detail_areas.is_empty());
     }
 
     #[test]
@@ -501,6 +632,82 @@ mod tests {
         assert_eq!(nasa.layers().1.as_deref(), Some("asset-1000000101"));
         assert_ne!(nasa.scene(), bake().scene());
         assert!(bake().config().imagery_sources.is_none());
+    }
+
+    fn addressed(terrain: &str, template: &str) -> crate::addressed::Addressed {
+        crate::addressed::Addressed {
+            terrain: Some(url::Url::parse(terrain).unwrap()),
+            imagery: Some(crate::addressed::TemplateLayer {
+                key: "scene".to_owned(),
+                asset: 0,
+                template: template.to_owned(),
+                geographic: false,
+                max_level: Some(19),
+                token_header: None,
+                issuer: None,
+            }),
+        }
+    }
+
+    /// **A relief and an imagery named by their addresses are asked for by
+    /// numbers of their own**: the globe asks the addressed sources for
+    /// them, the tile store keeps them under those numbers, a pack is named
+    /// by them — another address, another scene — and no token is wanted
+    /// when both are addressed.
+    #[test]
+    fn addressed_sources_are_baked_under_numbers_of_their_own() {
+        let both = TapeBake {
+            token: String::new(),
+            addressed: addressed(
+                "https://t.example/relief/layer.json",
+                "https://t.example/aerial/{z}/{x}/{y}.webp",
+            ),
+            ..bake()
+        };
+        let terrain = both.addressed.terrain_asset().expect("a number");
+        let imagery = both.addressed.imagery_asset().expect("a number");
+        let config = both.config();
+        assert!(config.sources.is_some(), "the addressed sources answer");
+        assert_eq!(config.terrain_asset_id, terrain);
+        assert_eq!(config.imagery_asset_id, Some(imagery));
+        assert!(!both.needs_token());
+        let layers = both.layers();
+        assert_eq!(layers.0, crate::source_namespace(terrain));
+        assert_eq!(layers.1, Some(crate::source_namespace(imagery)));
+        let declared: Vec<String> = both.store_layers().into_iter().map(|l| l.name).collect();
+        assert!(declared.contains(&layers.0), "{declared:?}");
+        assert!(
+            declared.contains(layers.1.as_ref().unwrap()),
+            "{declared:?}"
+        );
+        let webp = both
+            .store_layers()
+            .into_iter()
+            .find(|l| Some(&l.name) == layers.1.as_ref());
+        assert_eq!(webp.map(|l| l.tile_type), Some("webp".to_owned()));
+
+        let other = TapeBake {
+            addressed: addressed(
+                "https://t.example/relief/layer.json",
+                "https://t.example/other/{z}/{x}/{y}.webp",
+            ),
+            ..both.clone()
+        };
+        assert_ne!(other.scene(), both.scene());
+        assert_ne!(both.scene(), bake().scene());
+
+        // The imagery alone addressed: ion's relief, and its token wanted.
+        let imagery_only = TapeBake {
+            addressed: crate::addressed::Addressed {
+                terrain: None,
+                ..both.addressed.clone()
+            },
+            ..bake()
+        };
+        let config = imagery_only.config();
+        assert_eq!(config.terrain_asset_id, crate::CESIUM_WORLD_TERRAIN);
+        assert_eq!(config.imagery_asset_id, Some(imagery));
+        assert!(imagery_only.needs_token());
     }
 
     #[test]
@@ -648,6 +855,8 @@ attribution = "the pictures' owner"
             substitute: Some(
                 crate::substitute::Substitute::read("film.tuile", file, 2).expect("read"),
             ),
+            sources: None,
+            addressed: Default::default(),
             ..bake()
         }
     }

@@ -819,6 +819,17 @@ async fn main() -> Result<(), Error> {
         done.smooth_ms / done.smoothed_tiles.max(1) as f64,
     );
     let megabytes = |b: u64| b as f64 / 1e6;
+    if let Some(card) = &done.card {
+        println!(
+            "drawn on {} ({}, driver {} {}), {} samples a pixel's side; {:?}",
+            card.adapter,
+            card.backend,
+            card.driver,
+            card.driver_info,
+            card.supersample,
+            card.limits
+        );
+    }
     println!(
         "{} frames at {}×{} in {:.1} s ({:.2} frames/s), {:.1} s of it before the first frame",
         done.frames,
@@ -860,8 +871,8 @@ async fn main() -> Result<(), Error> {
     }
     println!();
     println!(
-        "tiles: {} from the store, {} from the pack, {} source tiles renewed since the bake",
-        done.tiles_from_store, done.tiles_from_pack, done.renewed,
+        "tiles: {} from the store, {} from the pack",
+        done.tiles_from_store, done.tiles_from_pack,
     );
     println!(
         "drapes: {} kept from a smaller level, their tiles being far; {} entered again larger, their tiles come closer",

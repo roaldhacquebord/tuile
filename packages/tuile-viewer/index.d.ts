@@ -35,6 +35,13 @@ export interface ImageryLayer {
   scheme?: "webmercator" | "geographic";
   /** The deepest level a template serves. */
   maxLevel?: number;
+  /**
+   * What its pictures are: a `photograph`, which carries the light of the day
+   * it was taken, or a `reflectance`, the ground's own colour with no light in
+   * it, which a look that shades photographs leaves alone. The scene
+   * language's own words. `photograph` unless said.
+   */
+  pictures?: "photograph" | "reflectance";
 }
 
 /** Where terrain and imagery come from. */
@@ -74,6 +81,12 @@ export interface ViewerOptions {
   /** Whether the on-screen compass, zoom controls and menu are drawn. `true` unless said. */
   ui?: boolean;
   /**
+   * Whether the small indicator in the corner is drawn while the view still
+   * shows coarser tiles. `true` unless said; a page that says so itself, from
+   * the `loading` event, leaves it out.
+   */
+  refiningIndicator?: boolean;
+  /**
    * The bottom corner the caption keeps to: whose pictures are on screen, and
    * the last thing the viewer said. `bottom-right` unless said.
    */
@@ -91,6 +104,17 @@ export interface ViewerOptions {
    * decodes on the geometry server's own worker. `4` unless said.
    */
   decodeWorkers?: number;
+  /**
+   * The graphics memory the ground may take, MiB, in place of the profile's
+   * own: for a page that takes pictures of a view and would rather wait for
+   * its detail than draw it coarser. Held to what a tab's heaps and the
+   * device allow; `ready` says what the ground got.
+   */
+  gpuMemoryMib?: number;
+  /** Whether the page is told of every frame (`picture`). `false` unless said. */
+  pictures?: boolean;
+  /** Whether the on-screen controls have their atmosphere checkbox. `true` unless said. */
+  airToggle?: boolean;
   /**
    * The highest the eye may go, metres above the ellipsoid: a zoom out slows
    * into it, and a `view` or a `flyTo` above it is held to it. By default
@@ -124,12 +148,47 @@ export interface ViewerOptions {
    */
   lighting?: "off" | "on";
   /**
+   * Whether a procedural sea is drawn where the terrain's water mask says
+   * there is water. `"off"` unless said, or unless the person turned it on
+   * (**View › Procedural Sea**, kept in the page's local storage): the
+   * imagery's own water. `"on"` draws waves, which move while they can be
+   * seen; `"on,swell=3,wind=240"` states the sea too — its state, above 0 to
+   * 6 (1), and the bearing the waves travel towards, degrees (0). Said here,
+   * it wins over the person's last choice.
+   */
+  sea?: SeaMode;
+  /**
    * What the tilesets state of the filter on a surface whose material
    * carries its light (`KHR_materials_unlit`, photogrammetry): its
    * brightness, contrast and pivot, each a number above zero, the law's
    * where left out — the same filter a film draws such a surface with.
    */
   tilesetFilter?: { brightness?: number; contrast?: number; pivot?: number };
+  /**
+   * How the imagery of a steep face is read: an aerial photograph sees a
+   * cliff edge on, and is stretched down it into streaks. `false` leaves it
+   * as it is; each number left out is the default's.
+   */
+  steepFaces?:
+    | boolean
+    | {
+        /** The slope the change starts at, degrees from level (65). */
+        from?: number;
+        /** The slope it is whole at, degrees from level (83). */
+        full?: number;
+        /** How many mip levels coarser a face is read (3); 0 for none. */
+        blur?: number;
+        /** The ground one reading of a face covers at the least, metres (0). */
+        over?: number;
+        /** The grain given back, a share of the brightness (0.16). */
+        grain?: number;
+        /** How far its own relief turns a face from the light, 0 to 1 (0). */
+        relief?: number;
+        /** The grain's coarse cells, metres (4). */
+        coarse?: number;
+        /** The grain's fine cells, metres (1). */
+        fine?: number;
+      };
   /**
    * The instant the scene is lit for — where the sun, the Moon and the stars
    * stand: `"now"` (the default), `"sunset"` or `"sunrise"` (the next one over
@@ -164,6 +223,18 @@ export interface ViewerOptions {
    * that can only push, limited by origin and rate on the collector's side.
    */
   telemetry?: TelemetryOptions;
+  /**
+   * A scene document to open on: its text, YAML or JSON, or the JSON
+   * object. Its start view, its time, its air and its look are the page's
+   * where the page states none of its own (`view`, `time`, `timeOffset`,
+   * `timeRate`, `lighting` win over it). A scene whose camera moves, whose
+   * clock is keyed or that draws a trail or a name is played on the shown
+   * clock from the first picture ({@link Viewer.scene}). A page draws
+   * the sources of its `sources` and `tilesets`: a scene naming its own
+   * ground or layers of pictures is refused, with the node, and so is
+   * anything else it says that the viewer cannot draw.
+   */
+  scene?: string | object;
 }
 
 /** A collector to send the viewer's performance numbers to. */
@@ -192,7 +263,13 @@ export interface TilesetOffer {
 
 export interface ViewerEvents {
   /** The viewer draws, through this backend. */
-  ready: { backend: string };
+  ready: {
+    backend: string;
+    /** The graphics memory the ground got, MiB. */
+    gpuMemoryMib: number;
+    /** Whether `gpuMemoryMib` as stated was above what a tab and this device allow, and held to it. */
+    gpuMemoryHeld: boolean;
+  };
   /** The loading indicator came or went, or its progress moved. */
   loading: { shown: boolean; progress: number | null };
   /**
@@ -204,9 +281,80 @@ export interface ViewerEvents {
   viewChanged: Required<View>;
   /** The layer on screen changed, and with it whose pictures these are. */
   attributionChanged: { layer: string; name: string; attribution: string };
+  /**
+   * How far the picture is, once a second: tiles drawn (and among the wanted
+   * ones those drawn bare), loads still to land (and of them in flight), the
+   * coverage and the sharpness in words, whether the graphics budget has
+   * converged (`null` before it says), what the GPU holds for the ground
+   * (MiB), the budget's relaxation (`scale`, 1 is none) and what it holds
+   * against its target (MiB).
+   */
+  progress: {
+    tiles: number;
+    bare: number;
+    loading: number;
+    inFlight: number;
+    coverage: string;
+    sharpness: string;
+    converged: boolean | null;
+    mib: number;
+    scale: number;
+    heldMib: number;
+    targetMib: number;
+  };
+  /**
+   * One turn of the loop, with the `pictures` option: what the frame lacks
+   * of the picture its view asks for. All zeros and `answered`: it is that
+   * picture, whole. Told in the frame's own task, so a handler can read the
+   * canvas.
+   */
+  picture: {
+    drawn: boolean;
+    answered: boolean;
+    coarser: number;
+    lost: number;
+    bare: number;
+    underDraped: number;
+    changing: number;
+    /**
+     * The share, 0 to 1, of the ground on screen that no tile drawn is on:
+     * the backdrop shows there. A lower bound, on a grid of points. `lost`
+     * and `bare` do not see it, being counts over the tiles listed. `null`
+     * where there is no ground in view.
+     */
+    unchosen: number | null;
+    /**
+     * Tiles still wearing the layer drawn before the one asked for: all of
+     * them until that one answers.
+     */
+    former: number;
+    /**
+     * What puts a point of the world on this picture, for a page that lays
+     * its own elements over the ground: `viewProj` (column-major) takes
+     * metres about `origin` (ECEF metres) to clip space, and `picture` is
+     * where the picture stands in the canvas — left, top, width and height,
+     * as shares of it.
+     */
+    view: { origin: Float64Array; viewProj: Float32Array; picture: Float64Array };
+  };
+  /**
+   * A recording closed (`record(false)`, the viewer destroyed, or its bound held): the bytes
+   * of an MCAP file in tuile's session format, and the frames it holds.
+   */
+  recording: {
+    bytes: Uint8Array;
+    frames: number;
+    /** `asked`: closed by `record(false)` or the viewer destroyed; `bound`: it held its bound. */
+    reason: "asked" | "bound";
+    /** The bound it had, bytes. */
+    bound: number | null;
+  };
 }
 
 /** The diagnostic views, in the order the `D` key cycles them. */
+/** The procedural sea: off, on, or on with its state (`"on,swell=3,wind=240"`). */
+export type SeaMode = "off" | "on" | `on,${string}`;
+
 export type DiagnosticView = "normal" | "unlit" | "coverage" | "geometry" | "levels" | "lag" | "cap";
 
 export interface Viewer {
@@ -242,12 +390,39 @@ export interface Viewer {
    */
   lighting(mode: "off" | "on"): void;
   /**
+   * Draws the procedural sea (`"on"`, its state after it if said) or the
+   * imagery's own water (`"off"`, the default), from now on and for the next
+   * session — as the menu's **View › Procedural Sea** does. Throws on
+   * another mode.
+   */
+  sea(mode: SeaMode): void;
+  /**
    * Asks the budget what a `tuile://budget?…` link asks a desktop viewer,
    * `query` being the link's query: `"in_flight_drape=128"`,
    * `"spec=fpv&margin=300"`, `"spec=auto"`. Throws on a key or a value the
    * link would refuse.
    */
   budget(query: string): void;
+  /**
+   * Plays, pauses or moves along the scene the viewer opened on, as a
+   * `tuile://scene?…` link does: `"playing=off"`, `"at=12.5"`,
+   * `"playing=on&at=0"`. Throws on a key or a value the link would refuse.
+   */
+  scene(query: string): void;
+  /** Drapes another of the page's imagery layers, by key or name. */
+  imagery(layer: string): void;
+  /** How finely the ground is chosen: 1 as it is, 2 each tile as from half as far, within [0.25, 4]. */
+  detail(times: number): void;
+  /**
+   * Records the session — every frame's camera and context, the sky's state,
+   * the input, a few pictures a second, the picture's progress once a second,
+   * the page's notes — or closes the recording, which then comes as a
+   * `recording` event for the page to save. Readable with tuile's tools
+   * (`tuile-record`, Foxglove) and replayable in tuile's viewer.
+   */
+  record(on: boolean, boundMib?: number): void;
+  /** A few words of the page's onto the recording, on the frame being drawn. */
+  note(text: string): void;
   /** Releases the GPU, the worker and every listener. The viewer is unusable after. */
   destroy(): void;
   /**

@@ -32,6 +32,7 @@
 use glam::DVec3;
 use tuile_core::fetch::Fetched;
 use tuile_core::geo::{enu_frame, geodetic_to_ecef, Geodetic, WGS84_A};
+pub use tuile_core::tile_steps::{TileSteps, DEFAULT_TILE_STEPS, MAX_TILE_STEPS};
 
 use crate::decode::{encode, Header};
 use crate::ellipsoid::{Ellipsoid, ELLIPSOID_LEVELS};
@@ -390,23 +391,47 @@ pub enum Outside {
     NoSuchTile,
 }
 
-/// Vertices along a tile's side unless told otherwise: 76 spacings, about
-/// 8 m apart in a level-15 tile at the equator.
-pub const DEFAULT_VERTICES_PER_SIDE: usize = 77;
+/// Vertices along a tile's side unless told otherwise: 76 spacings
+/// ([`DEFAULT_TILE_STEPS`]), about 8 m apart in a level-15 tile.
+pub const DEFAULT_VERTICES_PER_SIDE: usize = DEFAULT_TILE_STEPS as usize + 1;
 
 /// A relief served as quantized-mesh terrain.
 ///
 /// Every tile covering any part of the footprint down to `max_level` is a
-/// regular grid of `vertices_per_side²` vertices sampled from the relief;
-/// below `max_level` there is no tile, and a client refines by cutting the
-/// deepest one. Outside the footprint, what [`Outside`] says.
+/// regular grid of vertices sampled from the relief, as many a side as
+/// [`Self::tile_steps`] says for its level; below `max_level` there is no
+/// tile, and a client refines by cutting the deepest one. Outside the
+/// footprint, what [`Outside`] says.
 pub struct HeightfieldSource<H> {
     pub heights: H,
     /// The deepest level of the relief's tiles.
     pub max_level: u32,
-    /// Vertices along a tile's side (at least 2).
-    pub vertices_per_side: usize,
+    /// The steps along a tile's side, by level: the source's declaration,
+    /// [`DEFAULT_TILE_STEPS`] where it says nothing. One count a level, so
+    /// that two neighbours share their edge's vertices.
+    pub tile_steps: TileSteps,
     pub outside: Outside,
+    /// The ground distance a vertex's slope is taken over, metres, at every
+    /// level whose vertices are closer than that; `0` takes it over the
+    /// level's own spacing.
+    ///
+    /// A level's own spacing halves with the level, and on rough ground the
+    /// slope changes with the distance it is taken over: the same rock is
+    /// then lit otherwise at each level, and flickers as the camera flies
+    /// from one to the next. Over one distance the levels agree, down to
+    /// the one whose spacing is that distance.
+    pub normal_reach_m: f64,
+}
+
+/// A tile made from a relief ([`HeightfieldSource::relief`]).
+pub struct ReliefTile {
+    /// The quantized mesh.
+    pub bytes: Vec<u8>,
+    /// The heights its header spans, metres: every vertex's, and those of
+    /// the ground beneath it.
+    pub range: (f32, f32),
+    coord: TileCoord,
+    samples: Samples,
 }
 
 impl<H: Heights> HeightfieldSource<H> {
@@ -416,9 +441,20 @@ impl<H: Heights> HeightfieldSource<H> {
         Self {
             heights,
             max_level,
-            vertices_per_side: DEFAULT_VERTICES_PER_SIDE,
+            tile_steps: TileSteps::default(),
             outside: Outside::default(),
+            normal_reach_m: 0.0,
         }
+    }
+
+    /// The vertices along a side of tile `coord`'s mesh, when this source
+    /// makes that tile: [`Self::tile_steps`] at its level, plus one. `None`
+    /// for a tile it does not serve.
+    pub fn vertices_per_side(&self, coord: TileCoord) -> Option<usize> {
+        let made = coord.level <= self.max_level
+            && (self.covers(coord)
+                || (self.outside == Outside::Ellipsoid && coord.level <= ELLIPSOID_LEVELS));
+        made.then(|| self.tile_steps.vertices_per_side(coord.level))
     }
 
     /// Whether tile `coord` is one of the relief's own: no deeper than
@@ -493,10 +529,94 @@ impl<H: Heights> HeightfieldSource<H> {
         })
     }
 
+    /// Tile `coord` of the relief, with its header spanning `beneath` as
+    /// well: the heights of the finer tiles under it, a summit its own
+    /// vertices are too far apart to reach included. A client bounds a tile
+    /// not loaded yet by its parent's header, so a parent that says less
+    /// than its children hold has them culled while they are on screen.
+    ///
+    /// `None` where the relief has a hole (NaN) at a vertex, or where a
+    /// vertex's slope is taken: a height is never guessed.
+    pub fn relief(&self, coord: TileCoord, beneath: Option<(f32, f32)>) -> Option<ReliefTile> {
+        let samples = self.samples(coord);
+        let normals = self.normals(&samples);
+        let whole = samples.whole() && normals.iter().flatten().all(|c| c.is_finite());
+        if !whole {
+            return None;
+        }
+        let own = samples.range();
+        let range = beneath.map_or(own, |(lo, hi)| (own.0.min(lo), own.1.max(hi)));
+        Some(ReliefTile {
+            bytes: samples.encoded(range, &normals),
+            range,
+            coord,
+            samples,
+        })
+    }
+
+    /// How far `tile`'s surface lies from the relief's deepest level, metres,
+    /// at `per_side²` places spread over it: what going down to the deepest
+    /// level would move there. Places where the relief has a hole are left
+    /// out.
+    pub fn departures(&self, tile: &ReliefTile, per_side: usize) -> Vec<f64> {
+        let rect = GeographicTilingScheme::default().tile_rect(tile.coord);
+        let (west, south) = (rect.west.to_degrees(), rect.south.to_degrees());
+        let (width, height) = (rect.width().to_degrees(), rect.height().to_degrees());
+        // The deepest level's own vertex spacing: its steps may not be this
+        // level's.
+        let scheme = GeographicTilingScheme::default();
+        let deepest = self.max_level.max(tile.coord.level);
+        let steps = f64::from(self.tile_steps.at(deepest));
+        let span = (
+            360.0 / (scheme.tiles_x(deepest) as f64 * steps),
+            180.0 / (scheme.tiles_y(deepest) as f64 * steps),
+        );
+        let place = |k: usize| (k as f64 + 0.5) / per_side as f64;
+        (0..per_side)
+            .flat_map(|j| (0..per_side).map(move |i| (place(i), place(j))))
+            .map(|(u, v)| {
+                let (lon, lat) = (west + u * width, south + v * height);
+                let ground = self.heights.mean_height(lon, lat, span.0, span.1);
+                (tile.samples.surface(u, v) - ground).abs()
+            })
+            .filter(|d| d.is_finite())
+            .collect()
+    }
+
+    /// The unit normal at each vertex, row-major, over
+    /// [`Self::normal_reach_m`] or the level's own spacing.
+    fn normals(&self, samples: &Samples) -> Vec<[f32; 3]> {
+        let n = samples.n as i64;
+        (0..n)
+            .flat_map(|j| (0..n).map(move |i| (i, j)))
+            .map(|(i, j)| self.normal_at(samples, i, j))
+            .collect()
+    }
+
+    /// A function of the vertex's place and its level's spacing only: two
+    /// neighbours agree along their shared edge.
+    fn normal_at(&self, samples: &Samples, i: i64, j: i64) -> [f32; 3] {
+        let reach_lat = self.normal_reach_m / (WGS84_A * 1f64.to_radians());
+        if reach_lat <= samples.span_lat {
+            return samples.normal(i, j);
+        }
+        let (lon, lat, _) = samples.get(i, j);
+        let shrink = libm::cos(lat.to_radians()).max(1e-6);
+        let reach_lon = (reach_lat / shrink).max(samples.span_lon);
+        let at = |dx: f64, dy: f64| {
+            self.heights
+                .mean_height(lon + dx, lat + dy, reach_lon, reach_lat)
+        };
+        let metres = 2.0 * WGS84_A * 1f64.to_radians();
+        let east = (at(reach_lon, 0.0) - at(-reach_lon, 0.0)) / (metres * reach_lon * shrink);
+        let north = (at(0.0, reach_lat) - at(0.0, -reach_lat)) / (metres * reach_lat);
+        unit_normal(lon, lat, east, north)
+    }
+
     /// The heights of tile `coord`'s vertices and of a ring of one more
     /// vertex around them, the neighbours its edge normals are taken from.
     pub(crate) fn samples(&self, coord: TileCoord) -> Samples {
-        let n = self.vertices_per_side.max(2);
+        let n = self.tile_steps.vertices_per_side(coord.level).max(2);
         let steps = (n - 1) as u64;
         let scheme = GeographicTilingScheme::default();
         // The level's global vertex grid: a vertex's place is its index in
@@ -528,66 +648,7 @@ impl<H: Heights> HeightfieldSource<H> {
     /// A tile of the relief: its grid of vertices, header, edges, normals.
     fn relief_tile(&self, coord: TileCoord) -> Vec<u8> {
         let samples = self.samples(coord);
-        let n = samples.n;
-        let steps = (n - 1) as f64;
-        let count = n * n;
-        let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
-        for j in 0..n {
-            for i in 0..n {
-                let h = samples.get(i as i64, j as i64).2;
-                lowest = lowest.min(h);
-                highest = highest.max(h);
-            }
-        }
-        // The header's f32 bounds hold every height: rounded outwards.
-        let mut min_height = lowest as f32;
-        if f64::from(min_height) > lowest {
-            min_height = min_height.next_down();
-        }
-        let mut max_height = highest as f32;
-        if f64::from(max_height) < highest {
-            max_height = max_height.next_up();
-        }
-        let range = f64::from(max_height) - f64::from(min_height);
-
-        let mut u = Vec::with_capacity(count);
-        let mut v = Vec::with_capacity(count);
-        let mut height = Vec::with_capacity(count);
-        let mut ecef = Vec::with_capacity(count);
-        let mut normals = Vec::with_capacity(count);
-        for j in 0..n {
-            for i in 0..n {
-                let (lon, lat, h) = samples.get(i as i64, j as i64);
-                u.push(i as f64 / steps);
-                v.push(j as f64 / steps);
-                height.push(if range > 0.0 {
-                    ((h - f64::from(min_height)) / range).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                });
-                ecef.push(geodetic_to_ecef(Geodetic {
-                    lon: lon.to_radians(),
-                    lat: lat.to_radians(),
-                    height: h,
-                }));
-                normals.push(samples.normal(i as i64, j as i64));
-            }
-        }
-        let header = Header::for_vertices(&ecef, min_height, max_height);
-        let grid = GridTopology::new(n);
-        let u = grid.reorder(&u);
-        let v = grid.reorder(&v);
-        let height = grid.reorder(&height);
-        let normals = grid.reorder(&normals);
-        encode(
-            &header,
-            &u,
-            &v,
-            &height,
-            &grid.indices,
-            Some(&normals),
-            &grid.edges,
-        )
+        samples.encoded(samples.range(), &self.normals(&samples))
     }
 }
 
@@ -596,6 +657,10 @@ impl<H: Heights> HeightfieldSource<H> {
 impl<H: Heights> TerrainSource for HeightfieldSource<H> {
     async fn fetch_tile(&self, coord: TileCoord) -> Result<Fetched<Vec<u8>>, TerrainSourceError> {
         self.tile(coord).map(Fetched::undated)
+    }
+
+    fn vertices_per_side(&self, coord: TileCoord) -> Option<usize> {
+        HeightfieldSource::vertices_per_side(self, coord)
     }
 }
 
@@ -614,12 +679,97 @@ impl Samples {
         self.points[((j + 1) * side + i + 1) as usize]
     }
 
+    /// Whether no vertex is a hole.
+    fn whole(&self) -> bool {
+        let n = self.n as i64;
+        (0..n).all(|j| (0..n).all(|i| self.get(i, j).2.is_finite()))
+    }
+
+    /// The least and greatest heights of the tile's vertices, as the
+    /// header's f32: rounded outwards, so that they hold every one.
+    fn range(&self) -> (f32, f32) {
+        let n = self.n as i64;
+        let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
+        for j in 0..n {
+            for i in 0..n {
+                let h = self.get(i, j).2;
+                lowest = lowest.min(h);
+                highest = highest.max(h);
+            }
+        }
+        let mut min_height = lowest as f32;
+        if f64::from(min_height) > lowest {
+            min_height = min_height.next_down();
+        }
+        let mut max_height = highest as f32;
+        if f64::from(max_height) < highest {
+            max_height = max_height.next_up();
+        }
+        (min_height, max_height)
+    }
+
+    /// The height of the mesh at `(u, v)` of the tile, from its south-west
+    /// corner: on the triangles [`GridTopology`] cuts each cell into.
+    fn surface(&self, u: f64, v: f64) -> f64 {
+        let steps = (self.n - 1) as f64;
+        let cell = |f: f64| (f * steps).floor().clamp(0.0, steps - 1.0);
+        let (c, r) = (cell(u), cell(v));
+        let (fu, fv) = (u * steps - c, v * steps - r);
+        let at = |i: i64, j: i64| self.get(c as i64 + i, r as i64 + j).2;
+        if fu + fv <= 1.0 {
+            at(0, 0) + fu * (at(1, 0) - at(0, 0)) + fv * (at(0, 1) - at(0, 0))
+        } else {
+            at(1, 1) + (1.0 - fu) * (at(0, 1) - at(1, 1)) + (1.0 - fv) * (at(1, 0) - at(1, 1))
+        }
+    }
+
+    /// The tile's quantized mesh, its header spanning `min_height..=max_height`
+    /// (every vertex's height is within), `normals` a vertex, row-major.
+    fn encoded(&self, (min_height, max_height): (f32, f32), normals: &[[f32; 3]]) -> Vec<u8> {
+        let n = self.n;
+        let steps = (n - 1) as f64;
+        let count = n * n;
+        let range = f64::from(max_height) - f64::from(min_height);
+
+        let mut u = Vec::with_capacity(count);
+        let mut v = Vec::with_capacity(count);
+        let mut height = Vec::with_capacity(count);
+        let mut ecef = Vec::with_capacity(count);
+        for j in 0..n {
+            for i in 0..n {
+                let (lon, lat, h) = self.get(i as i64, j as i64);
+                u.push(i as f64 / steps);
+                v.push(j as f64 / steps);
+                height.push(if range > 0.0 {
+                    ((h - f64::from(min_height)) / range).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                });
+                ecef.push(geodetic_to_ecef(Geodetic {
+                    lon: lon.to_radians(),
+                    lat: lat.to_radians(),
+                    height: h,
+                }));
+            }
+        }
+        let header = Header::for_vertices(&ecef, min_height, max_height);
+        let grid = GridTopology::new(n);
+        encode(
+            &header,
+            &grid.reorder(&u),
+            &grid.reorder(&v),
+            &grid.reorder(&height),
+            &grid.indices,
+            Some(&grid.reorder(normals)),
+            &grid.edges,
+        )
+    }
+
     /// The unit normal (ECEF) at vertex `(i, j)`: the slope of the heights
     /// either side of it, east and north, in its local frame.
     fn normal(&self, i: i64, j: i64) -> [f32; 3] {
         let (lon, lat, _) = self.get(i, j);
-        let (lon, lat) = (lon.to_radians(), lat.to_radians());
-        let east_metres = 2.0 * self.span_lon.to_radians() * WGS84_A * libm::cos(lat);
+        let east_metres = 2.0 * self.span_lon.to_radians() * WGS84_A * libm::cos(lat.to_radians());
         let north_metres = 2.0 * self.span_lat.to_radians() * WGS84_A;
         let rise_east = self.get(i + 1, j).2 - self.get(i - 1, j).2;
         let rise_north = self.get(i, j + 1).2 - self.get(i, j - 1).2;
@@ -630,14 +780,20 @@ impl Samples {
             0.0
         };
         let slope_north = rise_north / north_metres;
-        let local = DVec3::new(-slope_east, -slope_north, 1.0).normalize();
-        let world = enu_frame(Geodetic {
-            lon,
-            lat,
-            height: 0.0,
-        }) * local;
-        world.as_vec3().to_array()
+        unit_normal(lon, lat, slope_east, slope_north)
     }
+}
+
+/// The unit normal (ECEF) of ground at a place (degrees) rising `east` and
+/// `north` metres a metre.
+fn unit_normal(lon: f64, lat: f64, east: f64, north: f64) -> [f32; 3] {
+    let frame = enu_frame(Geodetic {
+        lon: lon.to_radians(),
+        lat: lat.to_radians(),
+        height: 0.0,
+    });
+    let world = frame * DVec3::new(-east, -north, 1.0).normalize();
+    world.as_vec3().to_array()
 }
 
 /// The triangles and edges of an `n × n` grid of vertices, numbered in the
@@ -1368,6 +1524,108 @@ mod tests {
         assert!(surrounded.is_available(TileCoord::new(ELLIPSOID_LEVELS, 0, 0)));
         assert!(!surrounded.is_available(TileCoord::new(15, 0, 0)));
         assert!(surrounded.is_available(inside(15)));
+    }
+
+    /// A source's declared steps are its tiles' grid, level by level, and
+    /// what it answers the budget for each tile before making it.
+    #[test]
+    fn a_tile_is_the_grid_its_source_declares_for_its_level() {
+        use tuile_core::tile_steps::LevelSteps;
+        let source = HeightfieldSource {
+            tile_steps: TileSteps::new(
+                40,
+                vec![LevelSteps {
+                    from: 13,
+                    to: 14,
+                    steps: 128,
+                }],
+                None,
+            )
+            .expect("steps"),
+            ..source()
+        };
+        for (level, n) in [(9u32, 41usize), (12, 41), (13, 129), (14, 129), (15, 41)] {
+            let c = inside(level);
+            let mesh = decode(&source.tile(c).expect("covered")).expect("decodes");
+            assert_eq!(mesh.vertex_count(), n * n, "level {level}");
+            assert_eq!(mesh.indices.len(), (n - 1) * (n - 1) * 6, "level {level}");
+            assert!(mesh.edges.iter().all(|e| e.len() == n), "level {level}");
+            assert_eq!(source.vertices_per_side(c), Some(n), "level {level}");
+        }
+        assert_eq!(source.vertices_per_side(inside(16)), None, "past max_level");
+        let far = TileCoord::new(5, 3, 7);
+        assert_eq!(
+            source.vertices_per_side(far),
+            Some(41),
+            "the ellipsoid around"
+        );
+        let bare = HeightfieldSource {
+            outside: Outside::NoSuchTile,
+            ..source
+        };
+        assert_eq!(bare.vertices_per_side(far), None, "nothing around");
+    }
+
+    /// At a declared count other than the default, two neighbours of a
+    /// level still ask for the very same points along their shared edge:
+    /// one count a level, one global grid of vertices a level.
+    #[test]
+    fn neighbours_of_a_declared_grid_share_their_edge_bit_for_bit() {
+        let source = HeightfieldSource {
+            tile_steps: TileSteps::uniform(152),
+            ..source()
+        };
+        let n = 153i64;
+        for level in [6u32, 11, 15] {
+            let a = tile_at(level, 0.07, -0.001);
+            let east = TileCoord::new(level, a.x + 1, a.y);
+            let north = TileCoord::new(level, a.x, a.y + 1);
+            let (sa, se, sn) = (
+                source.samples(a),
+                source.samples(east),
+                source.samples(north),
+            );
+            assert_eq!(sa.n, 153, "the declared grid, level {level}");
+            for k in 0..n {
+                let (p, q) = (sa.get(n - 1, k), se.get(0, k));
+                assert_eq!(
+                    (p.0.to_bits(), p.1.to_bits(), p.2.to_bits()),
+                    (q.0.to_bits(), q.1.to_bits(), q.2.to_bits()),
+                    "{level} east {k}"
+                );
+                let (p, q) = (sa.get(k, n - 1), sn.get(k, 0));
+                assert_eq!(
+                    (p.0.to_bits(), p.1.to_bits(), p.2.to_bits()),
+                    (q.0.to_bits(), q.1.to_bits(), q.2.to_bits()),
+                    "{level} north {k}"
+                );
+            }
+        }
+    }
+
+    /// A quantized mesh numbers its vertices in 16 bits up to 65,536 of
+    /// them, in 32 past: a tile 255 steps a side (65,536 vertices) and one
+    /// of 256 (66,049) are both written and read whole, every index within
+    /// its tile, at the most steps a declaration may give.
+    #[test]
+    fn the_densest_grids_are_numbered_in_16_bits_and_past_them_in_32() {
+        for (steps, wide) in [(255u32, false), (256, true)] {
+            let source = HeightfieldSource {
+                tile_steps: TileSteps::uniform(steps),
+                ..source()
+            };
+            let c = inside(12);
+            let bytes = source.tile(c).expect("covered");
+            let mesh = decode(&bytes).expect("decodes");
+            let n = steps as usize + 1;
+            assert_eq!(mesh.vertex_count(), n * n);
+            assert_eq!(mesh.vertex_count() > 65_536, wide);
+            assert_eq!(mesh.indices.len(), (n - 1) * (n - 1) * 6);
+            assert!(mesh.indices.iter().all(|&i| (i as usize) < n * n));
+            assert!(mesh.edges.iter().all(|e| e.len() == n));
+            assert_eq!(mesh.normals.as_ref().map(Vec::len), Some(n * n));
+        }
+        assert_eq!(TileSteps::uniform(10_000).at(0), MAX_TILE_STEPS);
     }
 
     /// The ellipsoid's grid, numbered the same way: its tiles are made by

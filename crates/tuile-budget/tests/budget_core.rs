@@ -1925,6 +1925,56 @@ mod tiers {
         );
     }
 
+    /// A mesh whose need declares its cost — a source that makes its tiles
+    /// from a grid of heights knows their vertices before they land — is
+    /// counted at it, not at the meshes landed lately: four meshes landed at
+    /// the estimate, a tier of three times it, two more wanted whose
+    /// grids are three times as costly. The first starts on the floor
+    /// clause, the second waits; counted at the meshes landed, both would.
+    #[test]
+    fn a_mesh_start_is_counted_at_the_cost_its_need_declares() {
+        let declared = Bytes(MESH.0 * 3);
+        let mut c = small(8);
+        c.decoded_target = declared;
+        let mut r = Rig::new(c);
+        let first = [t(3, 0, 0), t(3, 1, 0), t(3, 2, 0), t(3, 3, 0)];
+        r.settle(&drawn(&first), 30);
+        let more = [t(3, 4, 0), t(3, 5, 0)];
+        let mut all = first.to_vec();
+        all.extend(more);
+        let mut need = drawn(&all);
+        for (id, n) in &mut need.drawn {
+            if more.contains(id) {
+                n.mesh_bytes = Some(declared);
+            }
+        }
+        let d = r.step(&need);
+        let started = d
+            .start
+            .iter()
+            .filter(|s| more.iter().any(|&m| s.resource == mesh(m)))
+            .count();
+        assert_eq!(
+            started, 1,
+            "{RED}: {started} meshes started where their declared grids leave room for one"
+        );
+        // Undeclared, the same two are counted as the meshes landed: both
+        // start.
+        let mut r = Rig::new({
+            let mut c = small(8);
+            c.decoded_target = declared;
+            c
+        });
+        r.settle(&drawn(&first), 30);
+        let d = r.step(&drawn(&all));
+        let undeclared = d
+            .start
+            .iter()
+            .filter(|s| more.iter().any(|&m| s.resource == mesh(m)))
+            .count();
+        assert_eq!(undeclared, 2, "the control: nothing declared, both start");
+    }
+
     /// #484: a resource that landed once is counted at that size. The GPU
     /// full of a drawn tile's drape, a second drape waits decoded at the
     /// base's size; a third, counted at the base's size, lands four times
@@ -4669,6 +4719,36 @@ mod stats {
             Some(dr(a, 4)),
             "{RED}: it waits for the camera to stop"
         );
+    }
+
+    /// A tile whose replacement is loading — its children wait as the
+    /// blockers of its swap — serves only until they land: its own level,
+    /// a level over the drape it wears, is not worth its restore for that
+    /// time (spec §5.3), however long it has needed it.
+    #[test]
+    fn a_tile_whose_replacement_is_loading_does_not_fetch_its_own_level() {
+        let mut r = Rig::interactive();
+        let a = t(3, 2, 2);
+        r.settle(&drawn_draped(&[a], 3), 20);
+        let kids = children(a);
+        let need = NeedSet {
+            blockers: kids.iter().map(|&k| (k, need(k))).collect(),
+            ..drawn_at_ratio(&[a], 12.)
+        };
+        let began = r.now;
+        let mut d = r.step(&need);
+        assert_eq!(d.stats.deficit.under_tiles(), 1, "a level under its need");
+        while r.now.since(began) < Micros::from_secs(2) {
+            assert!(
+                !d.start.iter().any(|s| s.resource == dr(a, 4))
+                    && !d.deliver.iter().any(|(x, _)| *x == dr(a, 4)),
+                "{RED}: its own level fetched while its children load"
+            );
+            // Its children's loads stay in flight: the swap waits.
+            r.load_where(|x| x.tile() == a);
+            r.upload(&d);
+            d = r.step(&need);
+        }
     }
 
     /// And a tile whose level moves is not fetched at every one: its dwell

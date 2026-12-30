@@ -32,6 +32,17 @@ pub enum Notation {
     Yaml,
 }
 
+impl Notation {
+    /// The notation a file's name says: `.json`, or `.yaml` and `.yml`.
+    pub fn of_file(path: &std::path::Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "json" => Some(Self::Json),
+            "yaml" | "yml" => Some(Self::Yaml),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Notation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -148,20 +159,40 @@ pub enum ErrorKind {
     NotAnExpression { count: usize },
     /// An operator of the language's design that this version does not
     /// evaluate yet.
-    #[error("the operator `{name}` is in the design of the scene language but not in this version of the model, which reads `keys` only")]
+    #[error("the operator `{name}` is in the design of the scene language but not in this version of the model, which reads `keys` everywhere and `turn`, `course`, `timed`, `ref` and `offset` where a heading, a place or a gaze is read")]
     OperatorNotInThisVersion { name: String },
+    /// An operator of this version written where its value is not read: a
+    /// `turn` where no heading is, a `timed` line where no place is.
+    #[error("the operator `{name}` is read {place}, not here")]
+    OperatorNotHere { name: String, place: &'static str },
     /// An object key that is no operator of the language.
     #[error("`{name}` is not an operator of the scene language")]
     UnknownOperator { name: String },
     /// `keys` with no pair.
     #[error("`keys` needs at least one [time, value] pair")]
     EmptyKeys,
-    /// An item of `keys` that is not a list of two.
-    #[error("an item of `keys` is a pair [time, value]")]
+    /// An item of `keys` that is not a list of two, or of three with an
+    /// ease.
+    #[error("an item of `keys` is a pair [time, value], or [time, value, ease]")]
     NotAPair,
     /// Key times that do not strictly increase.
-    #[error("key times strictly increase: {time} does not come after {previous}")]
+    #[error("times strictly increase: {time} does not come after {previous}")]
     KeysOutOfOrder { previous: f64, time: f64 },
+    /// A sequence that must never go back and does: a keyed pace whose
+    /// scene time decreases, stops along a line whose place moves back.
+    #[error("{what} never goes back: {value} comes after {previous}")]
+    GoesBack {
+        what: &'static str,
+        previous: f64,
+        value: f64,
+    },
+    /// A date where the scene's clock has no date to count from: `time.at`
+    /// is `now` or left out.
+    #[error("a date here is counted from `time.at`, which must then be an instant, not `now`")]
+    NeedsInstant,
+    /// A blend on the first span of `then`, which nothing comes before.
+    #[error("the first span starts the film: there is no span before it to blend from")]
+    NothingToBlendFrom,
     /// Two keys that say the same thing.
     #[error("says what `{other}` says: write one or the other")]
     Conflict { other: String },
@@ -219,6 +250,35 @@ pub enum ErrorKind {
     /// A key or a provider a layer of this kind does not take.
     #[error("`{field}` is not for a layer of kind `{kind}`")]
     NotForThisKind { field: String, kind: &'static str },
+    /// A key the first imagery layer, the ground, does not take.
+    #[error("the first imagery layer is the ground, drawn whole throughout: `{field}` is for a layer above it")]
+    NotForTheGround { field: String },
+    /// A `ref` to a name `define` does not hold.
+    #[error("`define` holds no `{name}`; it holds: {}", .known.join(", "))]
+    UnknownReference { name: String, known: Vec<String> },
+    /// A `ref` to a definition of a kind its place does not read.
+    #[error("`{name}` is {found}; {expected} is read here")]
+    WrongReference {
+        name: String,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// A chapter `time.chapters` does not hold.
+    #[error("`time.chapters` holds no `{name}`; it holds: {}", .known.join(", "))]
+    UnknownChapter { name: String, known: Vec<String> },
+    /// An extension's identifier that is not `owner.name`.
+    #[error("`{text}` is not an extension's identifier: `owner.name`, each a lowercase letter then lowercase letters, digits and `_`")]
+    BadExtensionId { text: String },
+    /// A version that is not a major, or a major and a minor.
+    #[error("`{text}` is not a version: write `1`, or `1.2` for the least minor")]
+    BadVersion { text: String },
+    /// An argument with keys for a parameter that is one value throughout.
+    #[error("the parameter `{name}` is one value for the whole scene: it takes no keys")]
+    ConstantParameter { name: String },
+    /// What a host has refused of an extension the scene uses: one it has
+    /// not, another version, arguments its declaration does not take.
+    #[error("{why}")]
+    ExtensionRefused { why: String },
 }
 
 impl ErrorKind {
@@ -245,11 +305,15 @@ impl ErrorKind {
             Self::OutOfRange { .. } => "out-of-range",
             Self::NotAnExpression { .. } => "not-an-expression",
             Self::OperatorNotInThisVersion { .. } => "operator-not-in-this-version",
+            Self::OperatorNotHere { .. } => "operator-not-here",
             Self::UnknownOperator { .. } => "unknown-operator",
             Self::EmptyKeys { .. } => "empty-keys",
             Self::NotAPair { .. } => "not-a-pair",
             Self::KeysOutOfOrder { .. } => "keys-out-of-order",
+            Self::GoesBack { .. } => "goes-back",
+            Self::NeedsInstant => "needs-instant",
             Self::Conflict { .. } => "conflict",
+            Self::NothingToBlendFrom => "nothing-to-blend-from",
             Self::BadInstant { .. } => "bad-instant",
             Self::BadColour { .. } => "bad-colour",
             Self::BadDigest { .. } => "bad-digest",
@@ -263,6 +327,14 @@ impl ErrorKind {
             Self::BadIdentifier { .. } => "bad-identifier",
             Self::OneProvider { .. } => "one-provider",
             Self::NotForThisKind { .. } => "not-for-this-kind",
+            Self::NotForTheGround { .. } => "not-for-the-ground",
+            Self::UnknownReference { .. } => "unknown-reference",
+            Self::WrongReference { .. } => "wrong-reference",
+            Self::UnknownChapter { .. } => "unknown-chapter",
+            Self::BadExtensionId { .. } => "bad-extension-id",
+            Self::BadVersion { .. } => "bad-version",
+            Self::ConstantParameter { .. } => "constant-parameter",
+            Self::ExtensionRefused { .. } => "extension-refused",
             Self::Unreadable { .. } => "unreadable",
         }
     }
@@ -284,6 +356,16 @@ fn range_text(min: &f64, max: &f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_files_name_says_its_notation() {
+        let of = |name: &str| Notation::of_file(std::path::Path::new(name));
+        assert_eq!(of("a/valley.yaml"), Some(Notation::Yaml));
+        assert_eq!(of("valley.YML"), Some(Notation::Yaml));
+        assert_eq!(of("valley.json"), Some(Notation::Json));
+        assert_eq!(of("valley.toml"), None);
+        assert_eq!(of("valley"), None);
+    }
 
     #[test]
     fn a_code_is_the_variants_name() {

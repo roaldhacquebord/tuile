@@ -22,8 +22,8 @@ use tuile_core::content::DecodedTileContent;
 use tuile_core::geo::{ecef_to_geodetic, enu_frame, geodetic_to_ecef, Geodetic};
 use tuile_terrain::{fill_content, GeographicTilingScheme, TileCoord};
 use tuile_wgpu::{
-    draw_to_texture, prepare, view_proj_from_world, FrameOnTexture, FrameTargets, GpuContext,
-    PreparedTile, Readback, SkyView, TileRenderer, ViewUniform, NOTHING_AFTER,
+    draw_to_texture, prepare, view_proj_from_world, DayNight, FrameOnTexture, FrameTargets,
+    GpuContext, PreparedTile, Readback, SkyView, TileRenderer, ViewUniform, NOTHING_AFTER,
 };
 
 const WIDTH: u32 = 384;
@@ -310,22 +310,46 @@ fn shoot_stated(
     stated: BakedFilter,
     name: &str,
 ) -> Picture {
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = TileRenderer::new(gpu, format);
+    let mut renderer = TileRenderer::new(gpu, FORMAT);
     renderer.set_baked_filter(stated);
+    let view = view_for(&eye, origin, &frame);
+    let rgba = draw(gpu, &mut renderer, tiles, &view, Some(&frame), name);
+    Picture {
+        rgba,
+        uniform: renderer.sky_uniform().expect("the sky is on"),
+    }
+}
+
+/// The target every picture here is drawn to.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// The view a host states for `eye` under `frame`'s sun: the closed-form
+/// light's ambient, no closed-form haze.
+fn view_for(eye: &Eye, origin: DVec3, frame: &tuile_wgpu::SkyFrame) -> ViewUniform {
     let sun = tuile_atmosphere::Sun::from_direction(frame.bodies.to_sun);
     let travel = sun.light_travel_direction().as_vec3();
-    renderer.set_view(
-        &gpu.queue,
-        &ViewUniform {
-            view_proj: view_proj_from_world(clip_from_world(&eye), origin),
-            sun_dir: [travel.x, travel.y, travel.z, 0.0],
-            params: [0.25, 0.0, 0.0, 0.0],
-            atmosphere: tuile_atmosphere::AerialPerspective::new(eye.at, origin, &sun, 0.0),
-        },
-    );
-    renderer.set_sky(gpu, Some(&frame));
-    let targets = FrameTargets::new(gpu, format, (WIDTH, HEIGHT));
+    ViewUniform {
+        view_proj: view_proj_from_world(clip_from_world(eye), origin),
+        sun_dir: [travel.x, travel.y, travel.z, 0.0],
+        params: [0.25, 0.0, 0.0, 0.0],
+        atmosphere: tuile_atmosphere::AerialPerspective::new(eye.at, origin, &sun, 0.0),
+    }
+}
+
+/// One frame of `tiles` drawn by `renderer` as it stands, `view` and then
+/// `sky` stated first, as a host states them every frame: the physical
+/// atmosphere, or none.
+fn draw(
+    gpu: &GpuContext,
+    renderer: &mut TileRenderer,
+    tiles: &[PreparedTile],
+    view: &ViewUniform,
+    sky: Option<&tuile_wgpu::SkyFrame>,
+    name: &str,
+) -> image::RgbaImage {
+    renderer.set_view(&gpu.queue, view);
+    renderer.set_sky(gpu, sky);
+    let targets = FrameTargets::new(gpu, FORMAT, (WIDTH, HEIGHT));
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sky test"),
         size: wgpu::Extent3d {
@@ -336,7 +360,7 @@ fn shoot_stated(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -369,10 +393,7 @@ fn shoot_stated(
     let path = dir.join(format!("sky-{name}.png"));
     rgba.save(&path).expect("save");
     eprintln!("{}", path.display());
-    Picture {
-        rgba,
-        uniform: renderer.sky_uniform().expect("the sky is on"),
-    }
+    rgba
 }
 
 /// The Pic du Midi, 2 877 m, looking west over the Pyrenees, a few degrees
@@ -1037,6 +1058,21 @@ fn linear_luminance(p: [u8; 3]) -> f64 {
 /// down with the sun `elevation` degrees up due south, the dataset stating
 /// `stated`: the middle pixel.
 fn baked_paving(gpu: &GpuContext, elevation: f64, stated: BakedFilter, name: &str) -> [u8; 3] {
+    baked_paving_under(
+        gpu,
+        elevation,
+        (stated, tuile_atmosphere::SkyLook::default()),
+        name,
+    )
+}
+
+/// [`baked_paving`], under a stated look.
+fn baked_paving_under(
+    gpu: &GpuContext,
+    elevation: f64,
+    (stated, look): (BakedFilter, tuile_atmosphere::SkyLook),
+    name: &str,
+) -> [u8; 3] {
     let eye = eye_at(0.0, 0.0, 30.0, 0.0, -89.9);
     let origin = eye.at;
     let paving = PAVING.map(srgb_to_linear);
@@ -1067,8 +1103,14 @@ fn baked_paving(gpu: &GpuContext, elevation: f64, stated: BakedFilter, name: &st
         view: view_of(&eye, origin),
         wall: 0.0,
     };
-    let p = shoot_stated(gpu, &tiles, origin, eye, frame, stated, name);
-    p.px(WIDTH / 2, HEIGHT / 2)
+    let mut renderer = TileRenderer::new(gpu, FORMAT);
+    renderer.set_baked_filter(stated);
+    renderer.set_air(Default::default(), look);
+    let view = view_for(&eye, origin, &frame);
+    let rgba = draw(gpu, &mut renderer, &tiles, &view, Some(&frame), name);
+    rgba.get_pixel(WIDTH / 2, HEIGHT / 2).0[..3]
+        .try_into()
+        .expect("three channels")
 }
 
 /// **The viewer shows a surface whose colour carries its light as the film
@@ -1107,5 +1149,159 @@ fn a_surface_carrying_its_light_is_its_photograph_under_the_reference_light() {
     assert!(
         (got / want - 1.0).abs() < 0.04,
         "a stated brightness of a half: {half:?}, luminance {got} against {want}"
+    );
+}
+
+/// **A compensation opens the whole shot, a photographed ground with it**:
+/// a stop down, the ground that carries its light is half as bright. A stop
+/// of the look's own exposure leaves it as it was, its brightness being set
+/// against that exposure.
+#[test]
+fn a_compensation_moves_the_photographed_ground_an_exposure_does_not() {
+    let Some(gpu) = gpu() else { return };
+    let look = tuile_atmosphere::SkyLook::default();
+    let shown = |look, name: &str| {
+        let stated = BakedFilter::default();
+        linear_luminance(baked_paving_under(&gpu, 45.0, (stated, look), name))
+    };
+    let as_metered = shown(look, "compensation-none");
+    let compensated = shown(
+        tuile_atmosphere::SkyLook {
+            compensation_ev: -1.0,
+            ..look
+        },
+        "compensation-down",
+    );
+    let exposed = shown(
+        tuile_atmosphere::SkyLook {
+            exposure_ev: look.exposure_ev - 1.0,
+            ..look
+        },
+        "exposure-down",
+    );
+    let ratio = compensated / as_metered;
+    assert!((0.47..0.53).contains(&ratio), "{ratio} a stop down");
+    let ratio = exposed / as_metered;
+    assert!((0.97..1.03).contains(&ratio), "{ratio} by the exposure");
+}
+
+/// **Whether there is a physical atmosphere is stated frame by frame.** One
+/// renderer, its atmosphere set, cleared and set again: each frame's ground
+/// is the ground a renderer only ever in that state draws, from the next
+/// frame on, both ways. At night, with the closed-form light's ambient at
+/// 1, so that the two states differ: without the air the ground is then its
+/// own grey (`GROUND`, about 79 in the target), and the air's night leaves
+/// it far darker.
+#[test]
+fn an_atmosphere_set_cleared_and_set_again_takes_effect_at_the_next_frame() {
+    let Some(gpu) = gpu() else { return };
+    let (tiles, origin, eye) = pic_du_midi(&gpu);
+    let night = sunset_at_the_pic(utc(2026, 6, 21, 12, 0)) + 5_400.0;
+    let frame = view_of(&eye, origin).at(night, 0.0);
+    let mut view = view_for(&eye, origin, &frame);
+    view.params[0] = 1.0;
+    let ground = |rgba: image::RgbaImage| {
+        Picture {
+            rgba,
+            uniform: bytemuck::Zeroable::zeroed(),
+        }
+        .luma_about(WIDTH / 2, HEIGHT * 3 / 4, 20)
+    };
+    let only = |sky: Option<&tuile_wgpu::SkyFrame>, name: &str| {
+        let mut renderer = TileRenderer::new(&gpu, FORMAT);
+        ground(draw(&gpu, &mut renderer, &tiles, &view, sky, name))
+    };
+    let with_air = only(Some(&frame), "air-only-set");
+    let without = only(None, "air-only-cleared");
+    eprintln!("ground with the air {with_air:.2}, without {without:.2}");
+    assert!(
+        (with_air - without).abs() > 10.0,
+        "the air changes nothing to see: {with_air:.2} and {without:.2}"
+    );
+    let mut renderer = TileRenderer::new(&gpu, FORMAT);
+    for (i, sky) in [Some(&frame), None, Some(&frame)].into_iter().enumerate() {
+        let name = format!("air-stated-{i}");
+        let seen = ground(draw(&gpu, &mut renderer, &tiles, &view, sky, &name));
+        let wanted = if sky.is_some() { with_air } else { without };
+        assert!(
+            (seen - wanted).abs() <= 0.5,
+            "frame {i}: ground {seen:.2}, where a renderer only in that state draws {wanted:.2}"
+        );
+    }
+}
+
+/// **Under a physical atmosphere, the ground's own day and night change
+/// nothing**: the air's own sunset and twilight light the ground, the
+/// reference. At sunset, where the stated edge is at its steepest, the
+/// ground is the same whether a day and a night are stated or not. Without
+/// the air, the same statement does change it: the test can see one.
+#[test]
+fn a_day_and_night_change_nothing_under_the_air() {
+    let Some(gpu) = gpu() else { return };
+    let (tiles, origin, eye) = pic_du_midi(&gpu);
+    let sunset = sunset_at_the_pic(utc(2026, 6, 21, 12, 0));
+    let frame = view_of(&eye, origin).at(sunset, 0.0);
+    let view = view_for(&eye, origin, &frame);
+    let stated = view.with_day_night(Some(DayNight::new(1.5, 0.2)));
+    let rows = [HEIGHT / 2 + 10, HEIGHT * 3 / 4, HEIGHT - 20];
+    let ground = |view: &ViewUniform, sky: Option<&tuile_wgpu::SkyFrame>, name: &str| {
+        let mut renderer = TileRenderer::new(&gpu, FORMAT);
+        let picture = Picture {
+            rgba: draw(&gpu, &mut renderer, &tiles, view, sky, name),
+            uniform: bytemuck::Zeroable::zeroed(),
+        };
+        rows.map(|row| picture.luma_about(WIDTH / 2, row, 20))
+    };
+    let under_air = [
+        ground(&view, Some(&frame), "day-night-unstated-air"),
+        ground(&stated, Some(&frame), "day-night-stated-air"),
+    ];
+    for ((a, b), row) in under_air[0].iter().zip(&under_air[1]).zip(rows) {
+        assert!(
+            (a - b).abs() <= 0.25,
+            "under the air, row {row}: {a:.2} unstated, {b:.2} stated"
+        );
+    }
+    let airless = [
+        ground(&view, None, "day-night-unstated"),
+        ground(&stated, None, "day-night-stated"),
+    ];
+    let moved = (airless[0].iter().zip(&airless[1])).any(|(a, b)| (a - b).abs() > 2.0);
+    assert!(
+        moved,
+        "without the air the statement changes nothing: {airless:?}"
+    );
+}
+
+/// **The ground the viewer's exposure meter reads over is a value a host
+/// states** (`SkyLook::metered_over`), the meter's law unchanged. Stated as
+/// the ground the view already has, nothing moves; stated as a summit under
+/// an eye that sees far over low ground, the meter meets other ground and
+/// the frame is exposed otherwise.
+#[test]
+fn the_ground_the_meter_reads_over_is_a_value_a_host_states() {
+    let Some(gpu) = gpu() else { return };
+    let eye = eye_at(PIC_LON, PIC_LAT, 2_877.0, 270.0, -4.0);
+    // The view knows the ground under the eye at sea level.
+    let frame = view_of(&eye, eye.at).at(utc(2026, 6, 21, 12, 0), 0.0);
+    let metered = |over: Option<f64>| {
+        let mut renderer = TileRenderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+        renderer.set_air(
+            tuile_atmosphere::AtmosphereParams::default(),
+            tuile_atmosphere::SkyLook {
+                metered_over: over,
+                ..tuile_atmosphere::SkyLook::default()
+            },
+        );
+        renderer.set_sky(&gpu, Some(&frame));
+        renderer.read_sky_light(&gpu).expect("on").ev100
+    };
+    let under = metered(None);
+    assert_eq!(metered(Some(0.0)), under, "the view's own ground, stated");
+    let summit = metered(Some(2_800.0));
+    eprintln!("metered over the view's ground {under:.3} EV, over 2 800 m {summit:.3} EV");
+    assert!(
+        (summit - under).abs() > 0.01,
+        "metered over 2 800 m the frame is exposed as over the sea: {summit} against {under}"
     );
 }

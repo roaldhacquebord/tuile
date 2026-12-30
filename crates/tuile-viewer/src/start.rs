@@ -93,6 +93,13 @@ IMAGERY_LAYERS
                        Moon and draws the air over it — most of the GPU's
                        work at rest. Without it, the last choice of the
                        menu's View > Lighting holds
+    --sea <off|on>     whether a procedural sea is drawn where the terrain
+                       says there is water: off (the default) leaves the
+                       imagery's; on draws waves that move while they can be
+                       seen. on,swell=3,wind=240 states it too: the sea state
+                       (above 0 to 6; 1) and the bearing the waves travel
+                       towards, degrees (0). Without it, the last choice of
+                       the menu's View > Procedural Sea holds
 
 SOURCES BY ADDRESS (no catalog, no token; each replaces the host's own):
     --terrain-url <url>          quantized-mesh terrain: the URL of its layer.json.
@@ -122,6 +129,20 @@ SOURCES BY ADDRESS (no catalog, no token; each replaces the host's own):
                                  brightness, contrast and pivot, each a number
                                  above zero, the law's where left out — the
                                  film's filter (`brightness=0.8,contrast=1.1`)
+
+STEEP GROUND:
+    --steep-faces off|<k>=<v>[,…] how the imagery of a steep face is read: an
+                                 aerial photograph sees a cliff edge on, and
+                                 is stretched down it into streaks. Blurred by
+                                 `blur` mip levels (3), or by what covers
+                                 `over` (0) metres of ground where that is
+                                 coarser, and given a grain of `grain` (0.16)
+                                 of its brightness, in cells of `coarse` (4)
+                                 and `fine` (1) metres, and a relief of
+                                 `relief` (0) of their slope that the light
+                                 falls on, from a slope of `from` (65)
+                                 degrees, wholly at `full` (83). `off` leaves
+                                 the photograph as it is
     -h, --help         print this and exit
 ";
 
@@ -344,9 +365,14 @@ pub(crate) enum Invocation {
         /// `--lighting`: whether the ground is lit, when the flag was given
         /// (`crate::lighting`).
         lighting: Option<crate::lighting::Lighting>,
+        /// `--sea`: the procedural sea, when the flag was given
+        /// (`crate::sea`).
+        sea: Option<crate::sea::Sea>,
         /// `--tileset-filter`: what the tilesets state of the filter on a
         /// surface whose material carries its light, the law's for the rest.
         tileset_filter: tuile_atmosphere::baked::BakedFilter,
+        /// `--steep-faces`: how the imagery of a steep face is read.
+        steep_faces: tuile_wgpu::SteepFaces,
     },
     /// Print [`usage`] and leave.
     Help,
@@ -550,7 +576,7 @@ where
     let mut here = false;
     let mut imagery: Option<String> = None;
     // The flags that take text: each at most once.
-    let mut texts: [(&str, Option<String>); 21] = [
+    let mut texts: [(&str, Option<String>); 23] = [
         ("--terrain-url", None),
         ("--imagery-template", None),
         ("--imagery-scheme", None),
@@ -572,6 +598,8 @@ where
         ("--tileset-filter", None),
         ("--scene", None),
         ("--catalogue", None),
+        ("--steep-faces", None),
+        ("--sea", None),
     ];
     let mut compression: Option<tuile_wgpu::ImageryCompression> = None;
     let mut seen = [false; FLAGS.len()];
@@ -658,14 +686,21 @@ where
     if here && (seen[0] || seen[1]) {
         return Err("--here and --lon/--lat both say where to start; give one".to_owned());
     }
-    let [(_, terrain), (_, template), (_, scheme), (_, max_level), (_, time), (_, offset), (_, rate), (_, ceiling), (_, record), (_, record_fps), (_, record_scale), (_, record_codec), (_, replay), (_, replay_period), (_, config), (_, tileset), (_, encode_level), (_, lighting), (_, tileset_filter), (_, scene), (_, catalogue)] =
+    let [(_, terrain), (_, template), (_, scheme), (_, max_level), (_, time), (_, offset), (_, rate), (_, ceiling), (_, record), (_, record_fps), (_, record_scale), (_, record_codec), (_, replay), (_, replay_period), (_, config), (_, tileset), (_, encode_level), (_, lighting), (_, tileset_filter), (_, scene), (_, catalogue), (_, steep_faces), (_, sea)] =
         texts;
     let tileset_filter = tileset_filter
         .map(|text| tileset_filter_named(&text))
         .transpose()?
         .unwrap_or_default();
+    let steep_faces = steep_faces
+        .map(|text| steep_faces_named(&text))
+        .transpose()?
+        .unwrap_or_default();
     let lighting = lighting
         .map(|text| crate::lighting::Lighting::named(&text).map_err(|why| format!("--{why}")))
+        .transpose()?;
+    let sea = sea
+        .map(|text| crate::sea::Sea::named(&text).map_err(|why| format!("--{why}")))
         .transpose()?;
     // Read as an altitude is, with the same bounds: it is one.
     let max_altitude = ceiling
@@ -710,7 +745,9 @@ where
         max_altitude,
         tilesets,
         lighting,
+        sea,
         tileset_filter,
+        steep_faces,
         record: crate::recording::RecordSettings {
             path: record.map(std::path::PathBuf::from),
             replay: replay.map(std::path::PathBuf::from),
@@ -720,6 +757,9 @@ where
                 record_scale.as_deref(),
                 record_codec.as_deref(),
             )?,
+            // A file has no bound of a heap's.
+            memory_ceiling: None,
+            memory_stated: None,
         },
         config: config.map(std::path::PathBuf::from),
         scene: scene.map(std::path::PathBuf::from),
@@ -800,6 +840,50 @@ pub(crate) fn tileset_filter_of(
         contrast,
         pivot,
     })
+}
+
+/// `--steep-faces`'s text: `off`, or `from=65,full=83,blur=3,over=0,
+/// grain=0.16,relief=0,coarse=4,fine=1`, each key at most once, any left out the default's.
+#[cfg(not(target_arch = "wasm32"))]
+fn steep_faces_named(text: &str) -> Result<tuile_wgpu::SteepFaces, String> {
+    if text.trim() == "off" {
+        return Ok(tuile_wgpu::SteepFaces::OFF);
+    }
+    let mut steep = tuile_wgpu::SteepFaces::default();
+    let mut said: Vec<&str> = Vec::new();
+    for pair in text.split(',') {
+        let (key, value) = pair.split_once('=').ok_or_else(|| {
+            format!("--steep-faces wants off, or key=value pairs, comma-separated; got {text:?}")
+        })?;
+        let key = key.trim();
+        let slot = match key {
+            "from" => &mut steep.from_deg,
+            "full" => &mut steep.full_deg,
+            "blur" => &mut steep.blur_levels,
+            "over" => &mut steep.blur_over_m,
+            "grain" => &mut steep.grain,
+            "relief" => &mut steep.relief,
+            "coarse" => &mut steep.grain_cells_m[0],
+            "fine" => &mut steep.grain_cells_m[1],
+            other => {
+                return Err(format!(
+                    "--steep-faces knows from, full, blur, over, grain, relief, \
+                     coarse and fine, not {other:?}"
+                ))
+            }
+        };
+        if said.contains(&key) {
+            return Err(format!("--steep-faces names {key} twice"));
+        }
+        said.push(key);
+        *slot = value
+            .trim()
+            .parse()
+            .map_err(|_| format!("--steep-faces's {key} is a number, not {value:?}"))?;
+    }
+    steep
+        .checked()
+        .map_err(|why| format!("--steep-faces: {why}"))
 }
 
 /// Asset numbers, comma-separated: `2275207` or `2275207,96188`. `what` is
@@ -923,7 +1007,9 @@ mod tests {
             scene: None,
             tilesets: None,
             lighting: None,
+            sea: None,
             tileset_filter: _,
+            steep_faces: _,
         }) = parsed
         else {
             unreachable!("{args:?} should start a session, got {parsed:?}");
@@ -1246,6 +1332,31 @@ mod tests {
         assert!(FLAGS_TEXT.contains("--imagery-compression <off|auto|bc7|astc>"));
     }
 
+    /// `--sea` is on or off, once, its state after it if it is said; without
+    /// it nothing is said, and the last choice holds, else off
+    /// (`crate::sea`).
+    #[test]
+    fn the_sea_is_named_once() {
+        use crate::sea::Sea;
+        let said = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run { sea, .. }) => sea,
+            other => unreachable!("{args:?} should start a session, got {other:?}"),
+        };
+        assert_eq!(said(&[]), None);
+        assert_eq!(said(&["--sea", "on"]), Some(Sea::default().turned(true)));
+        assert_eq!(said(&["--sea=off", "--lat", "3"]), Some(Sea::default()));
+        let rough = said(&["--sea=on,swell=4"]).expect("a sea");
+        assert_eq!((rough.is_on(), rough.swell), (true, 4.0));
+        for bad in [
+            &["--sea"][..],
+            &["--sea", "rough"],
+            &["--sea", "on", "--sea", "off"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(FLAGS_TEXT.contains("--sea <off|on>"));
+    }
+
     /// `--lighting` is on or off, once; without it nothing is said, and the
     /// session takes the last choice, else off (`crate::lighting`).
     #[test]
@@ -1368,6 +1479,43 @@ mod tests {
         assert!(FLAGS_TEXT.contains("--tileset-filter"));
     }
 
+    /// `--steep-faces` states the numbers it names, the defaults for the
+    /// rest, or none at all, and refuses what cannot be drawn.
+    #[test]
+    fn steep_faces_states_its_numbers_or_none() {
+        use tuile_wgpu::SteepFaces;
+        let steep = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run { steep_faces, .. }) => Ok(steep_faces),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(steep(&[]), Ok(SteepFaces::default()));
+        assert_eq!(steep(&["--steep-faces", "off"]), Ok(SteepFaces::OFF));
+        assert_eq!(
+            steep(&["--steep-faces", "blur=2,over=5,relief=0.5,fine=0.5"]),
+            Ok(SteepFaces {
+                blur_levels: 2.0,
+                blur_over_m: 5.0,
+                relief: 0.5,
+                grain_cells_m: [4.0, 0.5],
+                ..SteepFaces::default()
+            })
+        );
+        for bad in [
+            "on",
+            "blur",
+            "blur=x",
+            "blur=-1",
+            "tint=1",
+            "from=85",
+            "grain=0,grain=1",
+        ] {
+            let error = steep(&["--steep-faces", bad]).expect_err(bad);
+            assert!(error.contains("--steep-faces"), "{bad}: {error}");
+        }
+        assert!(FLAGS_TEXT.contains("--steep-faces"));
+    }
+
     /// `--tileset` names asset numbers, one or several, and anything that is
     /// not one is refused with the flag and the value named.
     #[test]
@@ -1445,7 +1593,9 @@ mod tests {
                 scene: None,
                 tilesets: None,
                 lighting: None,
+                sea: None,
                 tileset_filter: Default::default(),
+                steep_faces: Default::default(),
             })
         );
         // Either order, either coordinate.

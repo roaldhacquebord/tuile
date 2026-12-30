@@ -9,13 +9,19 @@
 use proptest::prelude::*;
 use tuile_scene::atmosphere::{Haze, Towns};
 use tuile_scene::brought::Colour;
-use tuile_scene::camera::{Camera, Place, Pose};
-use tuile_scene::look::{Auto, Daylight, Exposure, GroundLight, WhiteBalance};
+use tuile_scene::camera::{
+    Camera, Follow, Gaze, Heading, Offset, OffsetArgs, OffsetOf, Place, Pose, Subject, Track, Turn,
+    TurnArgs,
+};
+use tuile_scene::expr::Keys;
+use tuile_scene::look::{Auto, Daylight, Exposure, GroundLight, PhotoShade, WhiteBalance};
 use tuile_scene::sky::{Body, ConstantBody, Direction, Ephemeris, Sun};
-use tuile_scene::source::{AssetService, Ground, Layer, LayerKind, Provider, Scheme, Tiles};
+use tuile_scene::source::{
+    AssetService, Ground, Layer, LayerKind, Pictures, Provider, Scheme, Tiles, TilesetGround,
+};
 use tuile_scene::{
-    from_json, from_yaml, read, write, Air, At, Atmosphere, Degrees, Document, Expr, Look, Preset,
-    Sky, Switch, Time,
+    from_json, from_yaml, read, write, Air, At, Atmosphere, Authoring, Degrees, Document, Ease,
+    Expr, Key, Look, Pace, Preset, Sky, Switch, Time, When,
 };
 
 fn expr(lo: f64, hi: f64) -> BoxedStrategy<Expr<f64>> {
@@ -128,21 +134,34 @@ fn look() -> impl Strategy<Value = Look> {
             Just(Exposure::Auto(Auto::Auto)),
             expr(-10.0, 10.0).prop_map(Exposure::Stops),
         ]),
+        proptest::option::of(expr(-10.0, 10.0)),
         proptest::option::of(expr(0.25, 4.0)),
         proptest::option::of(expr(0.0, 4.0)),
         proptest::option::of(prop_oneof![
             Just(WhiteBalance::Daylight(Daylight::Daylight)),
             [0.1f64..4.0, 0.1f64..4.0, 0.1f64..4.0].prop_map(WhiteBalance::Gains),
         ]),
+        proptest::option::of((
+            proptest::option::of(0.0f64..1.0),
+            proptest::option::of((0.0f64..1.0).prop_map(|from| [from, from + 0.5])),
+        )),
         proptest::option::of(prop_oneof![Just(GroundLight::Lit), Just(GroundLight::Flat)]),
     )
         .prop_map(
-            |(exposure_ev, contrast, saturation, white_balance, ground)| Look {
-                exposure_ev,
-                contrast,
-                saturation,
-                white_balance,
-                ground,
+            |(exposure_ev, compensation_ev, contrast, saturation, white_balance, shade, ground)| {
+                Look {
+                    exposure_ev,
+                    compensation_ev,
+                    contrast,
+                    saturation,
+                    white_balance,
+                    photo_shade: shade.map(|(own_facing, highlight)| PhotoShade {
+                        own_facing,
+                        highlight,
+                        ..PhotoShade::default()
+                    }),
+                    ground,
+                }
             },
         )
 }
@@ -156,9 +175,30 @@ fn document() -> impl Strategy<Value = Document> {
     .prop_map(|text| At::parse(text).unwrap());
     let time = (
         proptest::option::of(at),
-        proptest::option::of(prop_oneof![Just(0.0), Just(1.0), 0.0f64..10_000.0]),
+        proptest::option::of(prop_oneof![
+            prop_oneof![Just(0.0), Just(1.0), 0.0f64..10_000.0].prop_map(Pace::Rate),
+            // A clock: 0 at the first picture, then scene seconds that never
+            // go back, each key with an ease.
+            prop::collection::vec((0.1f64..100.0, 0.0f64..5_000.0, ease()), 0..4).prop_map(
+                |steps| {
+                    let mut keys = vec![Key::new(0.0, When::Seconds(0.0), None)];
+                    let (mut t, mut scene) = (0.0, 0.0);
+                    for (dt, ds, e) in steps {
+                        t += dt;
+                        scene += ds;
+                        keys.push(Key::new(t, When::Seconds(scene), e));
+                    }
+                    Pace::Clock(Keys::eased(keys).unwrap())
+                }
+            ),
+        ]),
     )
-        .prop_map(|(at, pace)| Time { at, pace });
+        .prop_map(|(at, pace)| Time {
+            at,
+            pace,
+            chapters: None,
+            settle_s: None,
+        });
     (
         (
             proptest::option::of(time),
@@ -170,10 +210,11 @@ fn document() -> impl Strategy<Value = Document> {
             proptest::option::of(ground()),
             proptest::option::of(layers()),
             proptest::option::of(camera()),
+            proptest::option::of(authoring()),
         ),
     )
         .prop_map(
-            |((time, sky, atmosphere, look), (ground, layers, camera))| Document {
+            |((time, sky, atmosphere, look), (ground, layers, camera, authoring))| Document {
                 time,
                 sky,
                 atmosphere,
@@ -181,25 +222,146 @@ fn document() -> impl Strategy<Value = Document> {
                 ground,
                 layers,
                 camera,
+                authoring,
                 ..Document::default()
             },
         )
 }
 
-fn camera() -> impl Strategy<Value = Camera> {
-    (
-        -180.0f64..=180.0,
-        -90.0f64..=90.0,
-        -500.0f64..1e8,
-        -360.0f64..=360.0,
-        -90.0f64..=90.0,
-    )
-        .prop_map(|(lon, lat, height_m, heading_deg, pitch_deg)| {
-            Camera::Pose(Pose {
-                eye: Place { lon, lat, height_m },
-                heading_deg,
-                pitch_deg,
+/// An authoring tool's value: any JSON, its numbers doubles.
+fn authoring() -> impl Strategy<Value = Authoring> {
+    use serde_json::{Number, Value};
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        (-1e12f64..1e12).prop_map(|x| Number::from_f64(x).map_or(Value::Null, Value::Number)),
+        "[ -~é]{0,10}".prop_map(Value::String),
+    ];
+    leaf.prop_recursive(3, 24, 4, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+            prop::collection::btree_map("[ -~]{0,8}", inner, 0..4)
+                .prop_map(|entries| Value::Object(entries.into_iter().collect())),
+        ]
+    })
+    .prop_map(Authoring)
+}
+
+fn ease() -> impl Strategy<Value = Option<Ease>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(Ease::Linear)),
+        Just(Some(Ease::Smooth)),
+        Just(Some(Ease::Pass)),
+        Just(Some(Ease::Step)),
+    ]
+}
+
+/// Keys of `value` on times `lo..hi`, each with an ease or none.
+fn eased<V: tuile_scene::expr::ExprValue + 'static>(
+    value: impl Strategy<Value = V> + 'static,
+) -> BoxedStrategy<Expr<V>> {
+    prop::collection::vec((0.0f64..600.0, value, ease()), 1..5)
+        .prop_map(|mut keys| {
+            keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            keys.dedup_by(|a, b| a.0 == b.0);
+            Expr::eased_keys(
+                keys.into_iter()
+                    .map(|(t, v, e)| Key::new(t, v, e))
+                    .collect(),
+            )
+            .unwrap()
+        })
+        .boxed()
+}
+
+fn place() -> impl Strategy<Value = Place> {
+    (-180.0f64..=180.0, -90.0f64..=90.0, -500.0f64..1e8).prop_map(|(lon, lat, height_m)| Place {
+        lon,
+        lat,
+        height_m,
+    })
+}
+
+fn track() -> BoxedStrategy<Track> {
+    prop_oneof![
+        place().prop_map(Track::from),
+        eased(place()).prop_map(Track::Expr),
+    ]
+    .boxed()
+}
+
+fn heading() -> BoxedStrategy<Heading> {
+    prop_oneof![
+        (-360.0f64..=360.0).prop_map(Heading::from),
+        eased((-360.0f64..=360.0).prop_map(Degrees)).prop_map(Heading::Expr),
+        (-360.0f64..=360.0, 0.0f64..30.0, -20.0f64..20.0).prop_map(|(from, start, rate)| {
+            Heading::Turn(Turn {
+                turn: TurnArgs {
+                    from_deg: Some(Expr::constant(Degrees(from))),
+                    start_s: Some(start),
+                    rate_deg_s: Some(rate),
+                    turns: None,
+                    over_s: None,
+                },
             })
+        }),
+    ]
+    .boxed()
+}
+
+fn pitch() -> BoxedStrategy<Expr<f64>> {
+    prop_oneof![
+        (-90.0f64..=90.0).prop_map(Expr::constant),
+        eased(-90.0f64..=90.0),
+    ]
+    .boxed()
+}
+
+fn camera() -> impl Strategy<Value = Camera> {
+    let pose = (track(), heading(), pitch()).prop_map(|(eye, heading_deg, pitch_deg)| Pose {
+        eye,
+        heading_deg,
+        pitch_deg,
+    });
+    let follow = (
+        track(),
+        heading(),
+        pitch(),
+        1.0f64..1e5,
+        proptest::option::of(0.0f64..500.0),
+    )
+        .prop_map(|(subject, heading_deg, pitch_deg, distance, up)| Follow {
+            subject,
+            heading_deg,
+            pitch_deg,
+            distance_m: Expr::constant(distance),
+            look_at: up.map(|up| {
+                Gaze::Offset(Offset {
+                    offset: OffsetArgs {
+                        of: OffsetOf::Subject(Subject::Subject),
+                        up_m: Some(Expr::constant(up)),
+                        east_m: None,
+                        north_m: None,
+                        ahead_m: None,
+                        right_m: None,
+                    },
+                })
+            }),
+            smooth_s: None,
+        });
+    (
+        prop_oneof![
+            pose.prop_map(|p| (Some(p), None)),
+            follow.prop_map(|f| (None, Some(f)))
+        ],
+        proptest::option::of(1.0f64..170.0),
+    )
+        .prop_map(|((pose, follow), field)| Camera {
+            pose,
+            follow,
+            field_deg: field.map(Expr::constant),
+            ..Camera::default()
         })
 }
 
@@ -246,15 +408,30 @@ fn layers() -> impl Strategy<Value = Vec<Layer>> {
         from,
         proptest::option::of("[A-Za-z0-9._-]{1,12}"),
         proptest::option::of("[ -~]{0,24}"),
+        proptest::option::of(prop_oneof![
+            Just(Pictures::Photograph),
+            Just(Pictures::Reflectance)
+        ]),
     )
-        .prop_map(|(from, credential, attribution)| Layer {
+        .prop_map(|(from, credential, attribution, pictures)| Layer {
             name: String::new(),
             kind: LayerKind::Imagery,
-            from,
+            from: Some(from),
             credential,
             attribution,
+            pictures,
             visible: None,
+            opacity: None,
             detail: None,
+            ground: None,
+            width_ln: None,
+            text: None,
+            size_ln: None,
+            under: None,
+            stalk: None,
+            colour: None,
+            use_: None,
+            with: None,
         });
     let tileset = (
         prop_oneof![
@@ -267,15 +444,30 @@ fn layers() -> impl Strategy<Value = Vec<Layer>> {
         proptest::option::of(any::<bool>()),
         proptest::option::of(0.01f64..16.0),
         proptest::option::of("[ -~]{0,24}"),
+        proptest::option::of(prop_oneof![
+            Just(TilesetGround::Replaced),
+            Just(TilesetGround::Kept)
+        ]),
     )
-        .prop_map(|(from, visible, detail, attribution)| Layer {
+        .prop_map(|(from, visible, detail, attribution, ground)| Layer {
             name: String::new(),
             kind: LayerKind::Tileset,
-            from,
+            from: Some(from),
             credential: None,
             attribution,
-            visible,
+            pictures: None,
+            visible: visible.map(Into::into),
+            opacity: None,
             detail,
+            ground,
+            width_ln: None,
+            text: None,
+            size_ln: None,
+            under: None,
+            stalk: None,
+            colour: None,
+            use_: None,
+            with: None,
         });
     prop::collection::vec(prop_oneof![imagery, tileset], 0..5).prop_map(|items| {
         items
@@ -292,6 +484,21 @@ fn layers() -> impl Strategy<Value = Vec<Layer>> {
 fn asset_service() -> impl Strategy<Value = Provider> {
     ("[A-Za-z0-9._-]{1,12}", 1u64..=(1 << 53) - 1)
         .prop_map(|(service, asset)| Provider::AssetService(AssetService { service, asset }))
+}
+
+/// A key that YAML 1.1 reads as a merge is quoted, and is then a key like
+/// any other, in a block and inside a list.
+#[test]
+fn a_merge_keys_name_is_a_key_when_quoted() {
+    let document = from_json(
+        r#"{ "scene": 0, "authoring": { "<<": { "<<": 1 }, "in": [{ "<<": "a" }, [{ "<<": 2 }]] } }"#,
+    )
+    .unwrap();
+    let yaml = document.to_yaml();
+    assert!(yaml.contains("\"<<\":"), "{yaml}");
+    let read = from_yaml(&yaml).unwrap();
+    assert_eq!(read, document);
+    assert_eq!(read.digest(), document.digest());
 }
 
 proptest! {

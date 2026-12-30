@@ -295,19 +295,25 @@ mod sea {
     }
 
     /// **A sea costs its texture and as much again while it is derived**:
-    /// RGBA8, one level, nothing staged or crossing, the blocks of its side
-    /// for the encode lane.
+    /// RGBA8, a level and the quarter under it that holds the gain,
+    /// nothing staged or crossing, the blocks of its side for the encode
+    /// lane.
     #[test]
-    fn a_sea_costs_its_side_squared() {
+    fn a_sea_costs_its_side_squared_and_a_quarter() {
         assert_eq!((SEA_SIDE, SEA_SIDE_COARSE, SEA_SIDE_OPEN), (512, 256, 64));
-        for (side, bytes, blocks) in [
+        for (side, level, blocks) in [
             (SEA_SIDE, 1_048_576, 16_384),
             (SEA_SIDE_COARSE, 262_144, 4_096),
             (SEA_SIDE_OPEN, 16_384, 256),
         ] {
             let c = sea_cost(side);
+            let bytes = level + level / 4;
             assert_eq!(c.gpu, Bytes(bytes), "{side}");
-            assert_eq!(c.transient, Bytes(bytes), "{side}: the baked scratch");
+            assert_eq!(
+                c.transient,
+                Bytes(level),
+                "{side}: the baked scratch, one level"
+            );
             assert_eq!(c.staging, Bytes::ZERO);
             assert_eq!(c.transfer, Bytes::ZERO);
             assert_eq!(c.encode_blocks, blocks);
@@ -521,6 +527,50 @@ mod wants {
             .b
             .resource(ResourceId::sea_of(dl(shown, 0, 3)).unwrap())
             .is_none());
+    }
+
+    /// A dry tile drawn and settled, then its parent, with water, listed as
+    /// its ancestor, the ancestors' seas as `preload` says: the parent, the
+    /// rig 30 steps later.
+    fn under_a_watery_ancestor(preload: tuile_budget::SeaPreload) -> (TileId, Rig) {
+        let (parent, child) = (t(3, 1, 1), t(4, 2, 2));
+        let mut need = watery(&[child], None);
+        let mut c = Rig::interactive_config();
+        c.sea_preload = preload;
+        let mut r = Rig::new(c);
+        // Settled first: the parent never stands in for the child.
+        run(&mut r, &need, 20);
+        let mut above = layered(parent, 3, &[0, 1]);
+        above.water = Some(Water::Open);
+        need.ancestors.push((parent, above));
+        run(&mut r, &need, 30);
+        (parent, r)
+    }
+
+    /// The seas of `tile`'s base drapes the session wants or holds, each
+    /// with its urgency.
+    fn seas_ahead(r: &Rig, tile: TileId) -> Vec<Option<Urgency>> {
+        (0..23)
+            .filter_map(|level| ResourceId::sea_of(dl(tile, 0, level)))
+            .filter(|sea| r.b.want_urgency(*sea).is_some() || r.b.resource(*sea).is_some())
+            .map(|sea| r.b.want_urgency(sea))
+            .collect()
+    }
+
+    /// **An ancestor's sea is not derived ahead by default**: its drape is
+    /// preloaded, and its sea waits for the tile to be drawn; asked for, it
+    /// is derived at the ancestor's urgency.
+    #[test]
+    fn an_ancestors_sea_is_not_derived_ahead_by_default() {
+        let asked = tuile_budget::SeaPreload {
+            ancestors: true,
+            ..tuile_budget::SeaPreload::DEFAULT
+        };
+        let (parent, r) = under_a_watery_ancestor(asked);
+        assert_eq!(seas_ahead(&r, parent), [Some(Urgency::Ancestor)]);
+        let (parent, r) = under_a_watery_ancestor(tuile_budget::SeaPreload::DEFAULT);
+        assert!(r.b.residency().drawable(parent), "the ancestor preloaded");
+        assert_eq!(seas_ahead(&r, parent), [], "its sea derived ahead");
     }
 
     /// **A new epoch of a drape's layer refreshes its sea**: new imagery is

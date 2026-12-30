@@ -1681,12 +1681,20 @@ impl State {
         if let Some(p) = tree.parent(tile) {
             need = need.with_parent(p);
         }
+        // A mesh its source makes from a grid of heights it declares is
+        // counted at that grid's cost before it lands: a denser grid, more
+        // bytes.
+        if let Some(side) = host.loader.vertices_per_side(tile) {
+            let cost = crate::tile_steps::grid_mesh_cost(u64::from(side));
+            need = need.with_mesh_bytes(cost.gpu);
+        }
         let center = props.bounding_volume.center();
         let mut distance = f64::INFINITY;
         let mut sse = 0.0f64;
         let mut centrality = 0.0f64;
         let mut footprint: Option<TexelFootprint> = None;
         let reach = host.loader.drapes(tile);
+        let beside_casters = views.iter().any(|v| v.casts().is_some());
         for v in views {
             let d = props.bounding_volume.distance_to_point(v.position());
             distance = distance.min(d);
@@ -1704,7 +1712,12 @@ impl State {
                 1.0
             };
             centrality = centrality.max((1.0 + cos_off) / 2.0);
-            if let Some(reach) = &reach {
+            // What only casts into the view is drawn in the sun's map, which
+            // has no picture: it asks for none past the coarsest. So does
+            // ground a casting view brought in, of the camera beside it.
+            let dressed = v.casts().is_none()
+                && !(beside_casters && !props.bounding_volume.intersects_frustum(v.frustum()));
+            if let Some(reach) = reach.as_ref().filter(|_| dressed) {
                 // A texel seen obliquely covers fewer pixels. The angle is
                 // the view ray's against the globe's up at the tile, eased by
                 // the tile's steepest ground: a slope facing the eye is seen
@@ -4842,6 +4855,44 @@ mod tests {
             excess(0),
             excess(1)
         );
+    }
+
+    /// **A mesh made from a declared grid is counted at that grid's
+    /// cost**: the need of a tile whose loader says how many vertices its
+    /// side holds carries what that grid costs, a denser one more; a tile
+    /// its loader cannot say of carries nothing, and the budget counts it
+    /// as its class's meshes landed. Red with the loader's answer left out
+    /// of the need.
+    #[test]
+    fn the_need_carries_the_cost_of_a_declared_grid() {
+        use crate::traversal::tests::BandTree;
+        struct Gridded;
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        impl TileLoader for Gridded {
+            async fn load(&self, _id: TileId) -> Result<Loaded, LoadError> {
+                Err(LoadError::Failed("never asked".into()))
+            }
+            fn vertices_per_side(&self, id: TileId) -> Option<u32> {
+                (id == TileId(0)).then_some(153)
+            }
+        }
+        let loader: Arc<dyn TileLoader> = Arc::new(Gridded);
+        let tree = BandTree;
+        let clock = default_clock();
+        let host = Host {
+            tree: &tree,
+            loader: &loader,
+            clock: &clock,
+            composite: None,
+        };
+        let views = [BandTree::view(0.0)];
+        let need =
+            |t: u64| State::need_of(&host, &HashMap::new(), None, &views, true, 16.0, TileId(t));
+        let declared = crate::tile_steps::grid_mesh_cost(153).gpu;
+        assert_eq!(need(0).mesh_bytes, Some(declared));
+        assert!(declared > crate::tile_steps::grid_mesh_cost(77).gpu);
+        assert_eq!(need(1).mesh_bytes, None);
     }
 
     /// **A drape is a load of its own, and every drawn item is dressed.**

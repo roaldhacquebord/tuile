@@ -26,6 +26,36 @@ pub(crate) struct TilesetFilterSpec {
     pub pivot: Option<f32>,
 }
 
+/// A page's `steepFaces`: `false`, or the numbers it changes
+/// ([`tuile_wgpu::SteepFaces`] says what each is for).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SteepFacesSpec {
+    On(bool),
+    Stated(SteepFacesNumbers),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SteepFacesNumbers {
+    #[serde(default)]
+    pub from: Option<f32>,
+    #[serde(default)]
+    pub full: Option<f32>,
+    #[serde(default)]
+    pub blur: Option<f32>,
+    #[serde(default)]
+    pub over: Option<f32>,
+    #[serde(default)]
+    pub grain: Option<f32>,
+    #[serde(default)]
+    pub relief: Option<f32>,
+    #[serde(default)]
+    pub coarse: Option<f32>,
+    #[serde(default)]
+    pub fine: Option<f32>,
+}
+
 /// The options, as the package hands them over.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +69,16 @@ pub(crate) struct Options {
     /// The device's memory in gibibytes, when the browser says.
     #[serde(default)]
     pub device_memory: Option<f64>,
+    /// The graphics memory the ground may take, in mebibytes, in place of
+    /// the profile's own: for a page that takes pictures of a view — a film
+    /// — and would rather wait for all its detail than draw it coarser.
+    #[serde(default)]
+    pub gpu_memory_mib: Option<u32>,
+    /// Whether the page is told of every frame (`picture`), and not only
+    /// once a second (`progress`): what a page that keeps the frames reads,
+    /// to keep only those drawn at the detail their view asks for.
+    #[serde(default)]
+    pub pictures: bool,
     #[serde(default)]
     pub backend: BackendChoice,
     #[serde(default)]
@@ -50,6 +90,15 @@ pub(crate) struct Options {
     /// Whether the on-screen controls and the menu are drawn.
     #[serde(default = "yes")]
     pub ui: bool,
+    /// Whether those controls have their atmosphere checkbox: left out by a
+    /// page with a switch of its own.
+    #[serde(default = "yes")]
+    pub air_toggle: bool,
+    /// Whether the small indicator in the corner is drawn while the view is
+    /// still made of coarser tiles: left out by a page that says so itself,
+    /// from the `loading` event. The launch's own indicator always is.
+    #[serde(default = "yes")]
+    pub refining_indicator: bool,
     /// Which bottom corner the caption — whose pictures these are — keeps to.
     #[serde(default)]
     pub attribution: CaptionSide,
@@ -81,12 +130,23 @@ pub(crate) struct Options {
     /// else off: see [`Options::lighting`] and `crate::lighting`.
     #[serde(default, deserialize_with = "lighting")]
     pub lighting: Option<crate::lighting::Lighting>,
+    /// The procedural sea: `off` (the default — the imagery's own water) or
+    /// `on`, with its state after it if the page says one
+    /// (`on,swell=3,wind=240`), as `--sea`. Left out, the person's last
+    /// choice holds, else off: see [`Options::sea`] and `crate::sea`.
+    #[serde(default, deserialize_with = "sea")]
+    pub sea: Option<crate::sea::Sea>,
     /// What the tilesets state of the filter on a surface whose material
     /// carries its light — `{ brightness, contrast, pivot }`, each a number
     /// above zero and each optional, the law's where left out — as
     /// `--tileset-filter`. See [`Options::tileset_filter`].
     #[serde(default)]
     pub tileset_filter: Option<TilesetFilterSpec>,
+    /// How the imagery of a steep face is read — `false` as it is, or
+    /// `{ from, full, blur, grain, coarse, fine }`, each optional — as
+    /// `--steep-faces`. See [`Options::steep_faces`].
+    #[serde(default)]
+    pub steep_faces: Option<SteepFacesSpec>,
     /// The instant the scene is lit for: `now` (the default), `sunset`,
     /// `sunrise` or an RFC 3339 instant — as the `--time` flag.
     #[serde(default)]
@@ -106,6 +166,28 @@ pub(crate) struct Options {
     /// [`TelemetryOptions`]. Nothing is sent without it.
     #[serde(default)]
     pub telemetry: Option<TelemetryOptions>,
+    #[serde(default)]
+    pub scene: Option<String>,
+}
+
+/// What a page's `scene` option opens on, under the page's own options:
+/// a `view`, a `time`, a `timeOffset`, a `timeRate` or a `lighting` the
+/// page states wins over the scene's, as a flag does on a desktop.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PageScene {
+    /// The scene's start view, when the page names none.
+    pub view: Option<StartView>,
+    /// The scene's clock, when the page states no time.
+    pub clock: Option<tuile_atmosphere::ClockSettings>,
+    /// The air and the look the scene states, over the engine's.
+    pub air: tuile_atmosphere::AirTuning,
+    /// The compensation where the scene changes it as it plays.
+    pub compensation_ev: Option<tuile_scene::Expr<f64>>,
+    /// The scene played, when it moves or draws marks.
+    pub played: Option<crate::scene::Played>,
+    /// Whether the scene asks for the ground lit, when the page says
+    /// nothing of lighting.
+    pub lit: bool,
 }
 
 /// `telemetry: { endpoint, headers, attributes, intervalSeconds,
@@ -229,6 +311,30 @@ impl Options {
             .map_err(|why| why.replace("--tileset-filter", "tilesetFilter"))
     }
 
+    /// How a steep face's imagery is read, as `--steep-faces` reads it.
+    pub(crate) fn steep_faces(&self) -> Result<tuile_wgpu::SteepFaces, String> {
+        let d = tuile_wgpu::SteepFaces::default();
+        let said = match self.steep_faces {
+            None | Some(SteepFacesSpec::On(true)) => return Ok(d),
+            Some(SteepFacesSpec::On(false)) => return Ok(tuile_wgpu::SteepFaces::OFF),
+            Some(SteepFacesSpec::Stated(said)) => said,
+        };
+        tuile_wgpu::SteepFaces {
+            from_deg: said.from.unwrap_or(d.from_deg),
+            full_deg: said.full.unwrap_or(d.full_deg),
+            blur_levels: said.blur.unwrap_or(d.blur_levels),
+            blur_over_m: said.over.unwrap_or(d.blur_over_m),
+            grain: said.grain.unwrap_or(d.grain),
+            relief: said.relief.unwrap_or(d.relief),
+            grain_cells_m: [
+                said.coarse.unwrap_or(d.grain_cells_m[0]),
+                said.fine.unwrap_or(d.grain_cells_m[1]),
+            ],
+        }
+        .checked()
+        .map_err(|why| format!("steepFaces: {why}"))
+    }
+
     /// The camera's ceiling these options state, held to the bounds an
     /// altitude is, or the sentence that says it is out of them.
     pub(crate) fn max_altitude(&self) -> Result<f64, String> {
@@ -250,8 +356,55 @@ impl Options {
         crate::lighting::chosen(self.lighting, kept)
     }
 
+    /// The sea the viewer opens with, read in the same order.
+    pub(crate) fn sea(&self, kept: impl FnOnce() -> Option<crate::sea::Sea>) -> crate::sea::Sea {
+        crate::sea::chosen(self.sea, kept)
+    }
+
     /// The scene's clock these options state, or the sentence that says
     /// which of them is wrong.
+    /// The scene the page opens on (`scene`: a document in YAML or JSON),
+    /// or the sentence that says why not, naming the node. A page names its
+    /// sources in `sources` and `tilesets`: a scene that names its own is
+    /// refused there rather than drawn over sources it did not ask for.
+    pub(crate) fn scene(&self) -> Result<Option<PageScene>, String> {
+        let Some(text) = &self.scene else {
+            return Ok(None);
+        };
+        let opened = crate::scene::open_with(text, notation_of(text), &prepared())
+            .map_err(|r| format!("scene: {r}"))?;
+        let sources = [
+            (opened.ground.is_some(), "/ground"),
+            (opened.imagery.is_some(), "/layers"),
+            (!opened.tilesets.is_empty(), "/layers"),
+        ];
+        if let Some((_, at)) = sources.iter().find(|(named, _)| *named) {
+            return Err(format!(
+                "scene: {at}: a page draws the sources of its `sources` and `tilesets` options"
+            ));
+        }
+        let mut air = tuile_atmosphere::AirTuning::default();
+        opened.air.tune(&mut air);
+        let timed = self.time.is_some() || self.time_offset.is_some() || self.time_rate.is_some();
+        Ok(Some(PageScene {
+            view: opened
+                .view
+                .filter(|_| self.view.is_none())
+                .map(|eye| StartView {
+                    lon: eye.lon,
+                    lat: eye.lat,
+                    altitude: eye.altitude,
+                    heading: eye.heading,
+                    pitch: eye.pitch,
+                }),
+            clock: opened.clock.filter(|_| !timed),
+            air,
+            compensation_ev: opened.air.compensation_ev.clone(),
+            played: opened.played,
+            lit: opened.air.lit && self.lighting.is_none(),
+        }))
+    }
+
     pub(crate) fn clock(&self) -> Result<tuile_atmosphere::ClockSettings, String> {
         let rate = self.time_rate.map(|r| r.to_string());
         tuile_atmosphere::ClockSettings::parse(
@@ -281,12 +434,25 @@ fn lighting<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
+/// A sea named as the flag names it: `off`, `on`, `on,swell=3`. Left
+/// undefined, it is none.
+fn sea<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::sea::Sea>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|name| crate::sea::Sea::named(&name))
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
 fn default_encode_level() -> u32 {
     tuile_wgpu::DEFAULT_ENCODE_LEVEL
 }
 
+/// Left undefined, as the package passes an option the host did not give, it
+/// is the default.
 fn encode_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    let level = u32::deserialize(d)?;
+    let Some(level) = Option::<u32>::deserialize(d)? else {
+        return Ok(default_encode_level());
+    };
     tuile_wgpu::encode_level_named(&level.to_string()).map_err(serde::de::Error::custom)
 }
 
@@ -481,6 +647,10 @@ pub(crate) struct LayerSpec {
     /// default, substitutes nothing.
     #[serde(default)]
     pub substitute: Option<SubstituteSpec>,
+    /// What its pictures are, by the scene language's own words:
+    /// `photograph`, the default, or `reflectance`.
+    #[serde(default)]
+    pub pictures: tuile_core::raster::Pictures,
 }
 
 /// A value a page gives that is never printed: a `Debug` that withholds it.
@@ -577,12 +747,10 @@ impl SourcesSpec {
             if layers.iter().any(|l: &ImageryChoice| l.key == layer.key) {
                 return Err(format!("imagery {:?} is listed twice", layer.key));
             }
-            layers.push(ImageryChoice::new(
-                &layer.key,
-                &layer.name,
-                asset,
-                &layer.attribution,
-            ));
+            layers.push(
+                ImageryChoice::new(&layer.key, &layer.name, asset, &layer.attribution)
+                    .with_pictures(layer.pictures),
+            );
         }
         // A substitute is another layer of the list, by its key.
         for (i, layer) in self.imagery.iter().enumerate() {
@@ -701,6 +869,35 @@ fn template_asset(index: usize) -> i64 {
     -1 - i64::try_from(index).unwrap_or(i64::MAX - 1)
 }
 
+/// The notation a page's scene is in: JSON when it opens on a brace, else
+/// YAML.
+pub(crate) fn notation_of(text: &str) -> crate::scene::Notation {
+    if text.trim_start().starts_with('{') {
+        crate::scene::Notation::Json
+    } else {
+        crate::scene::Notation::Yaml
+    }
+}
+
+thread_local! {
+    /// The camera modules made ready for the page's scene before its viewer
+    /// starts (`prepareScene`, which `createViewer` awaits): a module runs
+    /// in its sandbox, found by its digest, its bytes fetched by the
+    /// browser.
+    static PREPARED: std::cell::RefCell<tuile_scene::Signals> =
+        std::cell::RefCell::default();
+}
+
+/// The camera modules made ready for the page's scene.
+pub(crate) fn prepared() -> tuile_scene::Signals {
+    PREPARED.with(|held| held.borrow().clone())
+}
+
+/// Keeps `signals` as the camera modules made ready for the page's scene.
+pub(crate) fn keep_prepared(signals: tuile_scene::Signals) {
+    PREPARED.with(|held| *held.borrow_mut() = signals);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,6 +919,30 @@ mod tests {
             ]
         }
     }"#;
+
+    /// The corner's indicator is drawn unless the page says it has its own.
+    #[test]
+    fn a_page_may_leave_the_refining_indicator_out() {
+        assert!(options(CATALOG).expect("a page").refining_indicator);
+        let said = CATALOG.replacen('{', "{ \"refiningIndicator\": false,", 1);
+        assert!(!options(&said).expect("a page").refining_indicator);
+    }
+
+    /// A layer's pictures are photographs unless the page says they are a
+    /// reflectance; another word is refused.
+    #[test]
+    fn a_layer_says_what_its_pictures_are() {
+        use tuile_core::raster::Pictures;
+        let with = |word: &str| {
+            let said = format!("\"pictures\": \"{word}\"");
+            options(&CATALOG.replace("\"scheme\": \"webmercator\"", &said))
+        };
+        let page = with("reflectance").expect("a page");
+        let (_, layers) = page.sources.choices().expect("layers");
+        let pictures: Vec<Pictures> = layers.iter().map(|l| l.pictures).collect();
+        assert_eq!(pictures, [Pictures::Photograph, Pictures::Reflectance]);
+        assert!(with("albedo").is_err());
+    }
 
     /// A template layer takes a token, under the header the page names, as
     /// another layer's substitute; the token is never printed, and goes
@@ -933,6 +1154,7 @@ mod tests {
             "ui": false, "view": { "lon": 6.86, "lat": 45.83, "altitude": 6000 },
             "attribution": "bottom-left", "showUnsupportedMessage": false, "rememberView": false,
             "decodeWorkers": 0, "imageryCompression": "astc",
+            "gpuMemoryMib": 6144, "pictures": true, "airToggle": false,
             "sources": {
                 "catalog": { "url": "https://catalog.test/" },
                 "terrain": { "asset": 7 },
@@ -950,6 +1172,9 @@ mod tests {
         assert!(!o.show_unsupported_message);
         assert!(!o.remember_view);
         assert_eq!(o.decode_workers, Some(0));
+        assert_eq!(o.gpu_memory_mib, Some(6144));
+        assert!(o.pictures);
+        assert!(!o.air_toggle);
         assert_eq!(
             o.imagery_compression,
             tuile_wgpu::ImageryCompression::Format(tuile_core::texels::BlockFormat::Astc4x4)
@@ -971,6 +1196,107 @@ mod tests {
             BackendChoice::Webgpu.backends(),
             BackendChoice::Webgl2.backends()
         );
+    }
+
+    /// **A page opens on a scene**, YAML or JSON: its start view, its
+    /// clock, its air and the scene played, each under what the page states
+    /// itself; a scene naming sources of its own is refused at its node,
+    /// the page's sources being the page's to give.
+    #[test]
+    fn a_page_opens_on_a_scene() {
+        let page = |extra: &str, scene: &str| {
+            let scene = serde_json::to_string(scene).expect("a string");
+            options(&format!(
+                r#"{{ "profile": "desktop", "sources": {{ "catalog": {{ "url": "https://c.test/" }}, "terrain": {{ "asset": 1 }}, "imagery": [] }}, "scene": {scene} {extra} }}"#
+            ))
+            .expect("valid")
+            .scene()
+        };
+        let moving = "scene: 0\ntime:\n  at: \"2026-06-21T12:00:00Z\"\ncamera:\n  then:\n    - { pose: { eye: { lon: 6, lat: 45, height_m: 3000 }, heading_deg: 90, pitch_deg: 20 }, until: 5 }\n    - { pose: { eye: { lon: 6.1, lat: 45, height_m: 3000 }, heading_deg: 90, pitch_deg: 20 }, until: 10 }\n";
+        let opened = page("", moving).expect("opens").expect("a scene");
+        let view = opened.view.expect("the scene's start");
+        assert_eq!((view.lon, view.lat, view.altitude), (6.0, 45.0, 3000.0));
+        assert!(opened.clock.is_some());
+        assert!(opened.played.expect("it moves").drives_the_eye);
+
+        let json = r#"{ "scene": 0, "camera": { "pose": { "eye": { "lon": 1, "lat": 2, "height_m": 900 }, "heading_deg": 0, "pitch_deg": 30 } } }"#;
+        let opened = page("", json).expect("opens").expect("a scene");
+        assert_eq!(opened.view.expect("a view").altitude, 900.0);
+
+        // The page's own view and time win.
+        let theirs = r#", "view": { "lon": 0, "lat": 0, "altitude": 1000 }, "time": "now""#;
+        let opened = page(theirs, moving).expect("opens").expect("a scene");
+        assert_eq!(opened.view, None);
+        assert_eq!(opened.clock, None);
+        assert!(opened.played.is_some(), "still played");
+
+        let sourced = "scene: 0\nground:\n  from: { url: \"https://t.test/layer.json\" }\n";
+        let refused = page("", sourced).expect_err("refused");
+        assert!(refused.contains("/ground"), "{refused}");
+        let wrong = page("", "scene: 0\ncamera: 3\n").expect_err("refused");
+        assert!(wrong.starts_with("scene: "), "{wrong}");
+        assert_eq!(
+            options(r#"{ "profile": "desktop", "sources": { "catalog": { "url": "https://c.test/" }, "terrain": { "asset": 1 }, "imagery": [] } }"#)
+                .expect("valid")
+                .scene(),
+            Ok(None)
+        );
+    }
+
+    /// **A page's scene whose camera is an author's module** is refused at
+    /// the camera's `use` until the module is made ready, and opens once it
+    /// is, as `createViewer` makes it ready before the viewer starts.
+    #[test]
+    fn a_page_s_scene_opens_on_the_camera_module_made_ready_before_it() {
+        use std::sync::Arc;
+        use tuile_module::{store::InMemory, ModuleStore, Modules};
+
+        let bytes = wat::parse_str(
+            r#"(module
+  (memory (export "memory") 1)
+  (func (export "tuile_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "tuile_init") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "tuile_at") (param f64) (result i32)
+    (f64.store (i32.const 0) (f64.const 6))
+    (f64.store (i32.const 24) (f64.const -1))
+    (f64.store (i32.const 64) (f64.const 1))
+    (f64.store (i32.const 72) (f64.const 40))
+    (f64.store (i32.const 80) (f64.const nan))
+    (i32.const 0)))"#,
+        )
+        .expect("a module");
+        let named = tuile_module::digest(&bytes);
+        let text = format!(
+            "scene: 0\n\
+             time: {{ at: \"2026-06-21T06:00:00Z\", chapters: {{ end: 4 }} }}\n\
+             define:\n  \
+               rig: {{ module: {{ from: {{ url: \"https://example.invalid/rig.wasm\" }}, digest: \"{named}\", implements: pose-signal }} }}\n\
+             camera: {{ use: rig, until: end }}\n"
+        );
+        let page = || {
+            let scene = serde_json::to_string(&text).expect("a string");
+            options(&format!(
+                r#"{{ "profile": "desktop", "sources": {{ "catalog": {{ "url": "https://c.test/" }}, "terrain": {{ "asset": 1 }}, "imagery": [] }}, "scene": {scene} }}"#
+            ))
+            .expect("valid")
+            .scene()
+        };
+        keep_prepared(tuile_scene::Signals::default());
+        let refused = page().expect_err("no module made ready");
+        assert!(refused.contains("/camera/use"), "{refused}");
+
+        let store = Arc::new(InMemory::default());
+        futures_executor::block_on(store.put(&named, bytes.into())).expect("kept");
+        let document = tuile_scene::from_yaml(&text).expect("a scene");
+        let signals = futures_executor::block_on(
+            Modules::default()
+                .with_store(store as Arc<dyn ModuleStore>)
+                .signals(&document.compile(), tuile_scene::Signals::default()),
+        )
+        .expect("made ready");
+        keep_prepared(signals);
+        assert!(page().expect("opens").is_some(), "a scene");
+        keep_prepared(tuile_scene::Signals::default());
     }
 
     /// Each compression the package documents reads as the flag's; anything
@@ -995,6 +1321,38 @@ mod tests {
         assert_eq!(with(r#""maxAltitude": 500000,"#), Ok(500_000.0));
         let why = with(r#""maxAltitude": 0,"#).expect_err("out of bounds");
         assert!(why.contains("maxAltitude"), "{why}");
+    }
+
+    /// A page's `steepFaces` is `false`, or the numbers it changes, and what
+    /// cannot be drawn or is not known is refused.
+    #[test]
+    fn the_steep_faces_are_read_as_the_flag_reads_them() {
+        use tuile_wgpu::SteepFaces;
+        let read = |value: &str| {
+            options(&CATALOG.replacen(
+                r#""name": "Atlas","#,
+                &format!(r#""name": "Atlas", "steepFaces": {value},"#),
+                1,
+            ))
+        };
+        let with = |value: &str| read(value).expect("valid").steep_faces();
+        let left_out = options(CATALOG).expect("valid").steep_faces();
+        assert_eq!(left_out, Ok(SteepFaces::default()));
+        assert_eq!(with("true"), Ok(SteepFaces::default()));
+        assert_eq!(with("false"), Ok(SteepFaces::OFF));
+        assert_eq!(
+            with(r#"{ "blur": 2, "over": 5, "relief": 0.5, "coarse": 8 }"#),
+            Ok(SteepFaces {
+                blur_levels: 2.0,
+                blur_over_m: 5.0,
+                relief: 0.5,
+                grain_cells_m: [8.0, 1.0],
+                ..SteepFaces::default()
+            })
+        );
+        let why = with(r#"{ "grain": 7 }"#).expect_err("out of bounds");
+        assert!(why.contains("steepFaces"), "{why}");
+        assert!(read(r#"{ "tint": 1 }"#).is_err(), "an unknown key");
     }
 
     /// A page's `tilesetFilter` states the tilesets' filter as
@@ -1054,6 +1412,31 @@ mod tests {
         assert_eq!(set.start, tuile_atmosphere::Start::Sunset);
         assert_eq!((set.offset, set.rate), (-1800.0, 30.0));
         assert!(with(r#""time": "teatime","#).is_err());
+    }
+
+    /// `sea` is `off` or `on`, its state after it; the page's word wins over
+    /// the person's last choice, which wins over off.
+    #[test]
+    fn the_sea_is_named_and_off_by_default() {
+        use crate::sea::Sea;
+        let with = |value: &str| {
+            options(&CATALOG.replacen(
+                r#""name": "Atlas","#,
+                &format!(r#""name": "Atlas", "sea": {value},"#),
+                1,
+            ))
+        };
+        let on = Sea::default().turned(true);
+        let page = options(CATALOG).expect("valid");
+        assert_eq!(page.sea(|| None), Sea::default());
+        assert_eq!(page.sea(|| Some(on)), on, "the last choice");
+        assert_eq!(with(r#""on""#).expect("on").sea(|| None), on);
+        let off = with(r#""off""#).expect("off");
+        assert_eq!(off.sea(|| Some(on)), Sea::default());
+        let rough = with(r#""on,swell=4""#).expect("rough").sea(|| None);
+        assert_eq!(rough.swell, 4.0);
+        let refused = with(r#""wet""#).expect_err("not a sea");
+        assert!(refused.contains("on or off"), "{refused}");
     }
 
     /// `lighting` is `off` or `on`; the page's word wins over the person's
@@ -1125,6 +1508,11 @@ mod tests {
         };
         assert_eq!(
             options(CATALOG).expect("valid").imagery_encode_level,
+            tuile_wgpu::DEFAULT_ENCODE_LEVEL
+        );
+        // As the package passes what the host left out.
+        assert_eq!(
+            with("null").expect("none given").imagery_encode_level,
             tuile_wgpu::DEFAULT_ENCODE_LEVEL
         );
         assert_eq!(with("1").expect("1").imagery_encode_level, 1);

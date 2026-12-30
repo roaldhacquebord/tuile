@@ -196,6 +196,18 @@ pub(crate) fn paste() -> Pasted {
     Pasted::Later
 }
 
+thread_local! {
+    /// The ground's graphics memory, bytes, and whether the page's statement
+    /// was held to it: what `ready` says.
+    static GROUND_MEMORY: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// The ground's graphics memory the page got, and whether what it stated
+/// was held to it (`crate::profile::Profile::for_a_page`): said with `ready`.
+pub(crate) fn ground_memory(bytes: u64, held: bool) {
+    GROUND_MEMORY.with(|m| m.set((bytes, held)));
+}
+
 /// The window draws: `ready`, with the backend. Or it never will: the note
 /// in the view, and `unsupported`, which the package turns into the typed
 /// error a host catches.
@@ -203,7 +215,12 @@ pub(crate) fn drawing(outcome: Result<&str, &str>) {
     match outcome {
         Ok(backend) => {
             BACKEND.with(|b| *b.borrow_mut() = Some(backend.to_owned()));
-            emit("ready", |o| set(o, "backend", backend));
+            let (bytes, held) = GROUND_MEMORY.with(std::cell::Cell::get);
+            emit("ready", |o| {
+                set(o, "backend", backend);
+                set(o, "gpuMemoryMib", (bytes >> 20) as f64);
+                set(o, "gpuMemoryHeld", JsValue::from_bool(held));
+            });
         }
         Err(why) => {
             super::screen::unsupported(why);
@@ -225,6 +242,96 @@ pub(crate) fn loading(shown: bool, progress: Option<f32>) {
             o,
             "progress",
             progress.map_or(JsValue::NULL, |p| f64::from(p).into()),
+        );
+    });
+}
+
+/// The picture's progress: `progress`, once a second, with the counts the
+/// status line prints — a page draws the bar a log line cannot.
+pub(crate) fn progress(p: &crate::desktop::Progress<'_>) {
+    emit("progress", |o| {
+        set(o, "tiles", p.tiles);
+        set(o, "bare", p.bare);
+        set(o, "loading", p.loading);
+        set(o, "inFlight", p.in_flight);
+        set(o, "coverage", p.coverage);
+        set(o, "sharpness", p.sharpness);
+        set(
+            o,
+            "converged",
+            p.converged.map_or(JsValue::NULL, JsValue::from_bool),
+        );
+        set(o, "mib", f64::from(p.mib));
+        set(o, "scale", f64::from(p.scale_milli) / 1000.0);
+        set(o, "heldMib", f64::from(p.held_mib));
+        set(o, "targetMib", f64::from(p.target_mib));
+    });
+}
+
+thread_local! {
+    static PICTURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`picture`] speaks: the page's `pictures` option.
+pub(crate) fn tell_every_picture(on: bool) {
+    PICTURES.with(|p| p.set(on));
+}
+
+/// Whether [`picture`] speaks.
+pub(crate) fn tells_pictures() -> bool {
+    PICTURES.with(std::cell::Cell::get)
+}
+
+/// One turn of the loop: `picture`, called in the same task as the frame it
+/// speaks of, so that a handler can read the canvas before the browser takes
+/// it. `drawn` is false on a turn that kept the picture on screen, which is
+/// then what the counts are of.
+pub(crate) fn picture(p: &crate::desktop::Picture) {
+    if !PICTURES.with(std::cell::Cell::get) {
+        return;
+    }
+    emit("picture", |o| {
+        set(o, "drawn", JsValue::from_bool(p.drawn));
+        set(o, "answered", JsValue::from_bool(p.answered));
+        set(o, "coarser", p.coarser);
+        set(o, "lost", p.lost);
+        set(o, "bare", p.bare);
+        set(o, "underDraped", p.under_draped);
+        set(o, "changing", p.changing);
+        set(
+            o,
+            "unchosen",
+            p.unchosen.map_or(JsValue::NULL, |s| f64::from(s).into()),
+        );
+        set(o, "former", p.former);
+        let view = js_sys::Object::new();
+        let (origin, picture) = (&p.view.origin[..], &p.view.picture[..]);
+        set(&view, "origin", js_sys::Float64Array::from(origin));
+        let view_proj = &p.view.view_proj[..];
+        set(&view, "viewProj", js_sys::Float32Array::from(view_proj));
+        set(&view, "picture", js_sys::Float64Array::from(picture));
+        set(o, "view", view);
+    });
+}
+
+/// A recording closed: `recording`, with the finished MCAP file's bytes as
+/// a `Uint8Array` and the frames it holds. The page is where the file goes
+/// from here — a download, a message to a server — because a page has no
+/// disk of its own to leave it on.
+pub(crate) fn recording_finished(
+    frames: u64,
+    bytes: &[u8],
+    why: crate::recording::Closed,
+    bound: Option<u64>,
+) {
+    emit("recording", |o| {
+        set(o, "frames", frames as f64);
+        set(o, "bytes", js_sys::Uint8Array::from(bytes));
+        set(o, "reason", why.word());
+        set(
+            o,
+            "bound",
+            bound.map_or(JsValue::NULL, |b| JsValue::from_f64(b as f64)),
         );
     });
 }
@@ -367,6 +474,33 @@ pub(crate) fn lighting_kept(name: &str) -> Option<crate::lighting::Lighting> {
     storage()
         .and_then(|s| s.get_item(&lighting_key(name)).ok().flatten())
         .and_then(|text| crate::lighting::Lighting::named(&text).ok())
+}
+
+/// Where the sea a person chose is kept for the next session of the viewer
+/// named `name`.
+fn sea_key(name: &str) -> String {
+    format!("tuile-viewer/sea/{name}")
+}
+
+/// Keeps `sea` for the next session; the default, off, forgets it.
+pub(crate) fn keep_sea(sea: crate::sea::Sea) {
+    let Some(storage) = storage() else {
+        return;
+    };
+    let key = sea_key(&name());
+    let _ = if sea == crate::sea::Sea::default() {
+        storage.remove_item(&key)
+    } else {
+        storage.set_item(&key, &sea.name())
+    };
+}
+
+/// The sea the last session of the viewer named `name` left, if it left one
+/// that reads as one.
+pub(crate) fn sea_kept(name: &str) -> Option<crate::sea::Sea> {
+    storage()
+        .and_then(|s| s.get_item(&sea_key(name)).ok().flatten())
+        .and_then(|text| crate::sea::Sea::named(&text).ok())
 }
 
 /// Keeps `link` as the view the next session of this viewer opens on, or —

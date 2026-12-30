@@ -52,11 +52,24 @@ scene: 0                              # the language's version; required
 time:
   at: "2026-06-21T13:05:00Z"          # or `now`, the default
   pace: 30                            # scene seconds a shown second; 1 by default
+                                      # or the clock: { keys: [[shown_s, scene_s or a date], …] }
+  settle_s: 4                         # the film comes to rest over its last 4 shown seconds:
+                                      # every clock slows to a stop, the film 2 s longer
 camera:                               # the host's own view when left out
-  pose:
+  pose:                               # or follow, below
     eye: { lon: 0.1418, lat: 42.9365, height_m: 3100 }   # WGS 84 degrees, metres above the ellipsoid
-    heading_deg: 290                  # clockwise from true north
+                                      # or { keys: … } of places, or { timed: … }
+    heading_deg: 290                  # clockwise from true north; or { turn: … }
     pitch_deg: 8                      # below the horizon: 0 level, 90 straight down
+  # follow:
+  #   subject: <a place, keys of places, or { timed: { of: { line: … }, stops: [[along, when], …] } }>
+  #                                   # or { timed: { of: …, along: { keys: [[shown_s, share, ease], …] } } }
+  #   heading_deg: 70                 # the direction looked along
+  #   pitch_deg: 26                   # looked down at the subject
+  #   distance_m: 1030
+  #   look_at: { offset: { of: subject, up_m: 210 } }   # or a place over time
+  #   smooth_s: 3                     # the subject averaged over 3 s first: a calmer camera
+  field_deg: 50                       # vertical field of view; the host's when left out
 ground:                               # the host's own relief when left out
   from: { url: "https://tiles.example/terrain/layer.json" }   # or { catalogue: <id> }
   credential: TERRAIN_KEY             # a name the host resolves, never a value
@@ -70,11 +83,19 @@ layers:                               # the host's own pictures when there is no
         scheme: webmercator           # or geographic; webmercator by default
         levels: [0, 19]
     attribution: "© Example"
+    pictures: photograph              # or reflectance: the ground's own colour, no light in it
+  - name: snow                        # a layer above the first, laid over what is under it
+    kind: imagery
+    from: { catalogue: example.snow }
+    opacity: 0.7                      # 0 to 1, or { keys: … } on the shown clock; 1 by default
+    visible: { from: 12, for_s: 20, fade_s: 3 }   # in and out over 3 s; a cut by default
   - name: city                        # OGC 3D Tiles over the globe
     kind: tileset
     from: { url: "https://tiles.example/city/tileset.json" }   # or catalogue, or asset-service
     detail: 1.5                       # the host's screen-space error over 1.5; 1 by default
     visible: true                     # true by default
+    ground: replaced                  # its content is the surface there, the default;
+                                      # or kept: it stands on the ground (trees, buildings)
 sky:
   sun: real                           # or off, or { azimuth_deg: 250, elevation_deg: 8 }
   moon: real                          # or off
@@ -92,26 +113,138 @@ atmosphere:                           # or `off`
   air: { module: … }                  # the author's whole air
 look:
   exposure_ev: auto                   # or stops, or { keys: … }
+  compensation_ev: 0.3                # over what the camera meters, or { keys: … }
   contrast: 1.05
   saturation: 0.95
   white_balance: daylight             # or three linear gains
+  photo_shade: { own_facing: 0.5 }    # photographs shaded, not lit again; {} for the values given
   ground: lit                         # or flat
+authoring:                            # the authoring tool's own value: any JSON
+  example.editor: { control: [[6.208, 45.837], [6.265, 45.845]], routed: foot }
 ```
 
-Every number of the sky, the atmosphere and the look is an **expression**:
-a constant, or `{ keys: [[time, value], …] }`. Times strictly increase; the
-value moves linearly between keys (an angle the short way round) and holds
-before the first and after the last. Keys of the sky and the atmosphere are
-read in scene seconds after `time.at`; keys of the look in shown seconds
-after the first picture. Every other operator of the design is known by name
-and refused as not in this version; the algebra lands in [`expr::Expr`],
-which is `non_exhaustive` for that.
+Every number of the sky, the atmosphere, the look and the camera is an
+**expression**: a constant, or `{ keys: [[time, value], …] }`. Times strictly
+increase; the value holds before the first key and after the last. A key may
+say how it leaves for the next one, `[time, value, ease]`: `linear` (the
+default, and version 0's only meaning), `smooth` (from rest to rest),
+`pass` (through the key without stopping: a monotone cubic, Fritsch and
+Carlson 1980, whose slopes carry the speed across the key and never leave
+the interval between neighbours) or `step` (held, then cut). An angle, and a
+place's longitude, move the short way round. Keys of the sky and the
+atmosphere are read in scene seconds after `time.at`; keys of the look and
+the camera in shown seconds after the first picture. Every other operator of
+the design is known by name and refused as not in this version; the algebra
+lands in [`expr::Expr`], which is `non_exhaustive` for that.
+
+**The parts read by several others** are named once, in `define` — a line, a
+line `timed` by stops, a place, with a `name` or none — and read with `{ ref:
+name }`. A document keeps its references as written; the compiled scene holds
+what they name.
+
+**The camera** is a span, or several one after another in `then`. A span is a
+`pose` (an eye, a heading, a pitch, each an expression), or a `follow` (a
+subject, a heading and pitch at which it is looked at, a distance; the eye
+stands back along them). A span of `then` ends at its `until`: a chapter of
+`time.chapters`, or a shown second. The last one's is the film's length.
+`blend_s` is the shown seconds a span takes over from the one before, from the
+instant it starts, a cut when left out; a span's own `blend_s` is its own
+handover, 0 a cut, under any camera-wide one. A span may end where the one
+before it ends: it lasts no time, is never on the picture, and the next one
+takes over from the last one that is; `clear: { clearance_m,
+level, smooth_s }` raises the eye to its clearance over the ground, never
+lowers it, and smooths the raise when `smooth_s` says over what time.
+A follow's `smooth_s` averages the subject's places over a window of so many
+authored seconds centred on each instant, under a raised cosine, before the
+eye stands back from them: a straight path at an even speed is kept as it is,
+a corner is cut. Only the camera's subject is smoothed; a trail of the same
+line is drawn as it is.
+Four operators are read only where they mean something:
+
+- `turn`, in a heading: `{ turn: { from_deg, start_s, rate_deg_s } }`, or
+  `turns` with `over_s`. The heading follows `from_deg` (any angle
+  expression) until `start_s`, then turns from wherever it is, unwrapped:
+  one turn and a half is 540°. In a span of `then`, `start_s` left out is the
+  span's start, and `from_deg` left out the heading the span before ends
+  with, read once when the scene is compiled.
+- `course`, in a heading: `{ course: { of: <timed line>, over_m } }`, the way
+  the line is travelled, read over `over_m` metres of it.
+- `timed`, in a place: `{ timed: { of: { line: [[lon, lat, height_m], …] },
+  stops: [[along, when], …] } }`. `along` is a share of the line (0 to 1) or
+  `{ along_m }`; `when` is scene seconds after `time.at` or a date. The
+  place moves at a constant speed between stops, on the scene's clock; a
+  repeated place is a dwell. In place of `stops`, `along` writes the progress on
+  the shown clock, a share of the line from 0 to 1 — a constant, or `{ keys:
+  [[shown_s, share, ease], …] }` whose eases carry the subject from key to
+  key, a repeated share holding it while the world's clock goes on — and
+  `along_m` the same in metres. It never goes back.
+- `offset`, in a follow's `look_at`: `{ offset: { of: subject | <place>,
+  up_m, east_m, north_m } }`, or `ahead_m` and `right_m` along the heading.
+  The gaze only turns the line of sight; the eye stays where the follow put
+  it.
+
+[`ResolvedScene::view_at`](compile::ResolvedScene) evaluates the camera at a
+shown second into a [`View`]: the eye, the heading, the pitch, the field.
+With `clear`, the host first reads the ground
+along the eye's path from its terrain source, at the level the document
+states ([`ResolvedScene::ground_wanted`](compile::ResolvedScene),
+`over_ground`), and until it has, `view_at` is an error that names
+`/camera/clear`: every view after that is the raised one, a continuous function
+of the shown second between two cuts, whatever relief a renderer has loaded.
+[`View::camera`] is the camera that view is, and
+[`ResolvedScene::marks`](compile::ResolvedScene) the shapes the route and the
+names are on its picture, the same for a window, a page and a film; the host
+gives the font.
+
+**Imagery layers stack**, bottom first. The first one drawn is the ground,
+drawn whole throughout: it takes neither an `opacity` nor a window, so the
+globe never shows through it. Each layer above is laid over those under it at
+its `opacity`, times how far its `visible: { from, for_s, fade_s }` window
+has come in: rising over `fade_s` from `from`, falling over the last `fade_s`
+of the window, a cut when `fade_s` is left out
+([`ResolvedScene::imagery_opacity`](compile::ResolvedScene)). Both are read
+on the shown clock, as the look's and the camera's keys are.
+
+**The route and the names** are layers. A `trail` draws a timed line of
+`define` up to the scene's clock, `width_ln` wide. A `text` writes, at a place
+of `define`, words or `{ get: name }`, `size_ln` tall, both in lines, thousandths
+of the picture's height: a phone, a desktop and a 4K film show the same drawing.
+A name is drawn over the relief, a mountain before its place included, so
+that it can always be read. Neither a `text` layer
+nor a place's `name` is ever required, and none is made up: a place with no
+name is a place like any other, and a layer that reads the name it has not
+writes nothing. `visible` left out draws the layer throughout; `{ from:
+<chapter or shown second>, for_s }` draws it for a time of the film, and for a
+`text`, `{ near: { ref }, within_m, for_s }` each time a timed line comes
+within a distance of its place, on the map.
+
+A `text` is words, a field of its place (`{ get: name }`, or `{ get:
+altitude_m }`: its height above the sea, the EGM96 geoid, to the metre, as
+`3100 m`), or a list of both written one after the other: `[{ get: name }, "
+", { get: altitude_m }]`, which writes nothing when its place has no name.
+`under` is a second line under the first, written the same way, three
+quarters of its size. `stalk: { length_ln, width_ln }` raises the words that
+many lines over their place on a line standing on it, `width_ln` wide (2 when
+left out), in the text's colour.
 
 A **module** is declared, never run: `{ module: { from: { url }, digest:
 "sha256:…", implements: <interface>, params: { name: type } }, with: { name:
 value } }`. The model checks the digest's form, that the interface is the one
 the place takes (`body`, `backdrop`, `medium`, `air`), and that every
 argument names a declared parameter of its type.
+
+**A camera may be an author's module** (`pose-signal`, the `signal`
+module): `define: { rig: { module: { …, implements: pose-signal, params: {
+passages: data, back_m: number } } } }`, and `camera: { use: rig, with: { … },
+inputs: { subject: { ref: walk } }, until: 24 }`. A `data` parameter takes any
+tree without null, passed whole. The laws of such a camera are the author's;
+this crate names none. The host registers the module's implementation under
+its digest (`Signals`, then `ResolvedScene::with_signals`): it is given the
+arguments, the inputs as written, and the film's pictures once, then asked for
+the pose at any shown second, which is the view to the bit. `time.pace: { use:
+rig }` makes the module's instants the scene's clock. A module camera states
+no `pose`, `follow`, `then`, `blend_s`, `clear` or `field_deg`, and no
+`time.settle_s`: the module gives all of them.
 
 **Sources** are written where they are used (section 6). A provider is
 one of `url` (the ground: a quantized-mesh terrain's `layer.json`; a
@@ -124,6 +257,19 @@ catalogue; the document never says which. A
 document never holds a credential: an address with user information or a
 query parameter named as one of [`source::CREDENTIAL_PARAMETERS`] is
 refused, and the source names its credential with `credential:` instead.
+
+An imagery layer's `pictures` say what they are: a `photograph`, the
+default, which carries the light of the day it was taken, or a
+`reflectance`, the ground's own colour, lit by the scene alone.
+
+**`authoring`** belongs to the tool the scene was written with: any JSON
+value, whose shape the language does not say — the points a person placed
+before a line was routed, how each stretch was made. It is carried through
+reading and writing unchanged and read by nothing: no player, not
+[`compile()`], and not the digest, so two documents that differ only there
+are one scene. Every number in it is a double, as everywhere else. The
+surfaces type it as their "any": `unknown` in TypeScript, `object` in
+Python.
 
 **Units and frames.** Places are WGS 84: longitude and latitude in degrees,
 heights in metres above the ellipsoid, every number `f64`. Instants are
@@ -145,7 +291,7 @@ takes are the types' own, and a deserializer that walks the tree
 Ranges and conflicting keys are checked once the document is read.
 
 The **canonical form** is RFC 8785 (JSON Canonicalization Scheme) of the
-model, and the **digest** SHA-256 of it, written `sha256:<64 hex>` — the form
+model, and the **digest** SHA-256 of it without the authoring value, written `sha256:<64 hex>` — the form
 the language already uses to name an import or a module. Comments, key order,
 notation and the spelling of a number leave it unchanged. JSON numbers are
 read correctly rounded (serde_json's `float_roundtrip`), like Rust's own
@@ -211,11 +357,17 @@ flat`, which belongs to the renderers' lighting, not to the atmosphere crate.
 
 ## Not in this version
 
-`chapters`, and a `pace` that varies; `needs`, `define` and `import`; a
-camera other than one fixed pose (`follow`, `look_at`, keys of poses, spans,
-hands), a pose's roll and field of view, a height above the ground; layer
-kinds other than `imagery` and `tileset`, a layer's opacity and
-`accept`, an imagery layer's visibility; the providers `archive`, `inline`, `tile-service`,
+A chapter at a date of the scene; `needs` and `import`; a definition other
+than a line, a timed line or a place; a span left to a hand, a blend, a field
+or a clearance of one span, a clearance over a path with no end; a camera-wide
+`look_at` and a pose's `looks_at`, a pose's roll, a height above the ground; a
+timed line's `law`, `start`,
+`arrive`, `between` and `scale`, its `heights` and points without a height;
+a tileset shown for a time of the film; sizes in pixels
+of the picture (`width_px`, `size_px`) or on the ground (`width_m`); layer
+kinds other than `imagery`, `tileset`, `trail` and `text`, the opacity of a
+layer other than an imagery one, a fade other than an imagery layer's,
+`accept`, an imagery layer shown near a timed line; the providers `archive`, `inline`, `tile-service`,
 `host` and `collection`, an imagery layer from a TileJSON
 address and a relief from elevation tiles; every operator but `keys`; the domains of section 4 beyond
 constant and time (the validator of domains has nothing to refuse until an

@@ -26,10 +26,36 @@ What stayed behind is what a film's overlays are *made for*:
 `OverlayCamera` carries a `BakedView` and the frame's own camera, which
 are a film's own vocabulary.
 
+# Shapes that stand on the ground
+
+A host never reads the ground to place a shape. It states, vertex by
+vertex, what a height is above — the ellipsoid, the ground under the
+vertex, the ground under an anchor, or the line between the ground under
+two anchors (`ground::HeightReference`) — and hands a
+`ground::GroundedMesh`. The engine places it on the surface it draws, and
+again whenever that surface changes under it: `ground::Placer`, the one
+placement the interactive viewer and the film share, against a
+`ground::DrawnGround` each of them implements.
+
+A mesh waits until all the ground under it is known, unless it says it may
+be cut (`ground::Missing::Cut`): then what stands on drawn ground is drawn,
+and the rest is left out until its ground is there.
+
+# Shapes sized on the picture
+
+`route::ribbons` makes the ribbon of a line over the ground, and
+`name::facing` a word at a place, each so many pixels of a `Picture`
+whatever its distance. They take plain values: the ellipsoid under a point
+and the letters' coverage come from the caller, who has an ellipsoid and a
+font.
+
 ## Where it sits
 
-No workspace dependency. Used by the renderers that draw overlays —
-`tuile-wgpu`, `tuile-film`, `tuile-film-gpu` — and by `tuile-viewer`.
+No workspace dependency: the ground a shape stands on is asked through a
+trait, so a host that only describes shapes takes nothing else. Used by
+`tuile-core` (whose drawn surface is a `DrawnGround`), by the renderers
+that draw overlays — `tuile-wgpu`, `tuile-film`, `tuile-film-gpu` — and by
+`tuile-viewer`.
 
 ## Example
 

@@ -478,6 +478,7 @@ impl App {
         let scene_format = gpu.scene_format().unwrap_or(surface_format);
         let mut renderer = TileRenderer::new(&gpu, scene_format);
         renderer.set_baked_filter(self.tileset_filter);
+        renderer.set_steep_faces(&gpu.queue, self.steep_faces);
         // The viewer's pass carries depth, so the overlay must declare it too.
         let overlay = OverlayRenderer::new(&gpu, surface_format, Some(DEPTH_FORMAT));
         let overlay_on_top = OverlayRenderer::new(&gpu, surface_format, Some(DEPTH_FORMAT));
@@ -511,6 +512,8 @@ impl App {
         }
         let targets = tuile_wgpu::FrameTargets::for_surface(&gpu, format, size)
             .with_scene(&gpu, gpu.scene_format());
+        let picture_passes = super::extensions::on_device(&gpu, &targets, &self.extensions);
+        let targets = targets.with_distance(&gpu, picture_passes.reads_distance());
         // Built and uploaded once for the whole session.
         let shell = tuile_wgpu::prepare(&gpu, &crate::backdrop::shell_content(), DVec3::ZERO);
 
@@ -528,6 +531,7 @@ impl App {
             scale,
             safe,
             readback: tuile_wgpu::Readback::default(),
+            picture_passes,
             shell,
         };
         configure_surface(&mut active);

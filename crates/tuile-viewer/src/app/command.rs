@@ -40,6 +40,9 @@ impl App {
                     Err(why) => tracing::error!("steering URL ignored: {why}"),
                 },
                 Request::Pasted(text) => self.go_to_the_link(text),
+                Request::Note(text) => self.note_on_the_tape(&text),
+                #[cfg(target_arch = "wasm32")]
+                Request::RecordBound(bytes) => self.bound_the_recording(bytes),
                 // Taken above; a page has no files to import.
                 Request::Import { .. } | Request::ImportFile(_) | Request::ImportFailed(_) => {}
             }
@@ -63,6 +66,21 @@ impl App {
             &steer::view_of(self.controller.target()),
             &self.clock_state(),
         )
+    }
+
+    /// The last thing said, while the title bar would show it.
+    #[cfg(feature = "offscreen")]
+    pub(crate) fn notice_text(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The budget's line, while it is asked for: what the credits bar leads
+    /// with in a window.
+    #[cfg(feature = "offscreen")]
+    pub(crate) fn budget_line_text(&self) -> Option<String> {
+        self.views
+            .budget_line
+            .then(|| super::credits::budget_line(tuile_core::metrics::budget().as_ref()))
     }
 
     /// Whose pictures these are, as one line of text: the imagery layer's
@@ -189,6 +207,17 @@ impl App {
                     crate::shell::keep_lighting(lighting);
                 }
             }
+            Command::Sea(sea) => self.switch_the_sea(sea),
+            #[cfg(target_arch = "wasm32")]
+            Command::Detail(times) => self.views.detail = super::input::detail_asked(times),
+            #[cfg(target_arch = "wasm32")]
+            Command::Margin(degrees) => {
+                self.views.margin = if degrees.is_finite() {
+                    degrees.clamp(0.0, 45.0).to_radians()
+                } else {
+                    0.0
+                };
+            }
             Command::CopyLink => self.copy_the_link(),
             Command::Snapshot => self.take_a_snapshot(),
             Command::PasteLink => self.go_to_the_copied_link(),
@@ -243,6 +272,10 @@ impl App {
                     self.drape(next);
                 }
             }
+            Command::Scene(ask) => match self.scene_play.as_mut() {
+                Some(play) => play.ask(ask, super::wall_seconds()),
+                None => tracing::warn!("no scene is being played: scene ignored"),
+            },
         }
     }
 
@@ -317,7 +350,7 @@ impl App {
     /// The state a key or a menu item is read against: the one last
     /// published, so that one press delivered twice asks for the same thing
     /// twice — see `crate::menu`.
-    pub(super) fn published(&self) -> crate::menu::State {
+    pub(crate) fn published(&self) -> crate::menu::State {
         let layers = self.imagery.layers.len();
         crate::snapshot::current().map_or(
             crate::menu::State {
@@ -346,6 +379,7 @@ impl App {
                     .shown(),
                 compressed: self.imagery_compression != tuile_wgpu::ImageryCompression::Off,
                 lit: self.views.lighting.is_on(),
+                sea: self.views.sea,
             },
             |snapshot| crate::menu::State::of(&snapshot, layers),
         )
@@ -389,6 +423,7 @@ impl App {
             budget_window_reservoir: self.panels[super::budget_screen::RESERVOIR].window.shown(),
             compression: self.imagery_compression,
             lighting: self.views.lighting,
+            sea: self.views.sea,
             ..Snapshot::of(&self.controller, size)
         };
         crate::snapshot::publish(snapshot);

@@ -256,15 +256,20 @@ pub struct Start {
     /// Tilesets on offer beside the host's, switched off unless among
     /// [`Self::tilesets`]: a scene's ([`Self::scene`]).
     pub tilesets_offered: Vec<crate::embed::TilesetChoice>,
-    /// How finely each tileset is refined, by asset: a scene's `detail`; 1
-    /// for the rest.
-    pub tileset_detail: Vec<(i64, f64)>,
+    /// How each tileset joins the scene, by asset: a scene's `detail` and
+    /// `ground`; the default for the rest.
+    pub tileset_fit: Vec<(i64, crate::scene::TilesetFit)>,
     /// Scene seconds for each second of the run: 0, the stated instant held,
     /// unless a scene says otherwise.
     pub pace: f64,
     /// The air's tuning: today's defaults, never the environment's, unless
     /// a scene says otherwise.
     pub air: tuile_atmosphere::AirTuning,
+    /// The look's compensation where a scene changes it as the film goes
+    /// ([`crate::scene::Air::compensation_ev`]).
+    pub compensation_ev: Option<tuile_scene::Expr<f64>>,
+    /// The scene played, when it moves ([`crate::scene::Opened::played`]).
+    pub played: Option<crate::scene::Played>,
     /// Where the eye's pictures go. `None`: read back synchronously — the
     /// step waits for its frame and its scan, and [`State::eyes`] and
     /// [`Headless::picture`] are that frame's, as a script wants. `Some`:
@@ -273,6 +278,25 @@ pub struct Start {
     /// the eye's readings are those of the latest frame the scan finished.
     /// One eye only.
     pub capture: Option<CaptureSettings>,
+}
+
+/// `host` with what the configuration file at `path` names in its place —
+/// its terrain, its layers and their substitutes, its tokens held for this
+/// process only — as a window started with `--config path` has it.
+pub fn configured(
+    host: Arc<dyn ViewerHost>,
+    path: &std::path::Path,
+) -> Result<Arc<dyn ViewerHost>, String> {
+    let identity = host.identity();
+    let settings = crate::import::start(
+        &identity.config_section,
+        Some(path),
+        &crate::host::Machine,
+        &identity.name,
+        crate::import::DEFAULT_CONFIG_FILE,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(crate::native::configured::Configured::wrap(host, settings))
 }
 
 /// Midsummer noon over Greenwich, 2026: the sun high over Europe.
@@ -297,9 +321,11 @@ impl Start {
             imagery_compression: tuile_wgpu::ImageryCompression::Off,
             tilesets: Vec::new(),
             tilesets_offered: Vec::new(),
-            tileset_detail: Vec::new(),
+            tileset_fit: Vec::new(),
             pace: 0.0,
             air: tuile_atmosphere::AirTuning::default(),
+            compensation_ev: None,
+            played: None,
             capture: None,
         }
     }
@@ -342,13 +368,15 @@ impl Start {
             self.pace = clock.rate;
         }
         if let Some(opened) = &taken.opened {
-            opened.tune(&mut self.air);
+            opened.air.tune(&mut self.air);
+            self.compensation_ev = opened.air.compensation_ev.clone();
+            self.played = opened.played.clone();
         }
         if let Some(on) = &taken.on {
             self.tilesets = on.clone();
         }
         self.tilesets_offered = taken.offered(std::mem::take(&mut self.tilesets_offered));
-        self.tileset_detail = taken.detail;
+        self.tileset_fit = taken.fit;
         let host = crate::native::configured::Configured::wrap(self.host, settings);
         self.host = crate::native::open::Addressed::wrap(host, addresses);
         Ok(self)
@@ -593,6 +621,8 @@ impl Headless {
                 // renderer's whole picture, and the viewers' default (off) is
                 // a person's choice, not a scenario's.
                 lighting: crate::lighting::Lighting::On,
+                // And no sea of the viewer's own, for the same reason.
+                sea: crate::sea::Sea::default(),
                 // A stated instant, held unless a scene sets its pace: two
                 // runs of a scenario are lit alike.
                 clock: tuile_atmosphere::ClockSettings {
@@ -605,10 +635,12 @@ impl Headless {
                 // person's settings or the environment.
                 imagery_encode_level: tuile_wgpu::DEFAULT_ENCODE_LEVEL,
                 air: start.air,
+                compensation_ev: start.compensation_ev.clone(),
+                played: start.played.clone(),
                 controls: true,
                 tilesets: start.tilesets_offered.clone(),
                 tilesets_on: start.tilesets.clone(),
-                tileset_detail: start.tileset_detail.clone(),
+                tileset_fit: start.tileset_fit.clone(),
             },
             rig: start.eyes.rig(),
             profile: start.device.profile(),
@@ -1166,5 +1198,135 @@ impl Drop for Headless {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(10));
         }
+    }
+}
+
+#[cfg(test)]
+mod configured_tests {
+    use super::*;
+    use crate::embed::{Identity, ImageryChoice, Sources, TerrainChoice};
+
+    const FAKE: &str = "fake.0123456789abcdef.not-a-real-token";
+
+    /// A host with one terrain and one layer of its own, reading the
+    /// configuration's `[ion]` table.
+    struct Own;
+
+    #[async_trait::async_trait]
+    impl ViewerHost for Own {
+        fn identity(&self) -> crate::embed::Identity {
+            Identity {
+                config_section: "ion".into(),
+                ..Identity::default()
+            }
+        }
+        fn terrain(&self) -> TerrainChoice {
+            TerrainChoice {
+                asset: 1,
+                cache: "terrain-1".into(),
+            }
+        }
+        fn imagery(&self) -> Vec<ImageryChoice> {
+            vec![ImageryChoice::new("own", "Own", 10, "")]
+        }
+        async fn connect(&self) -> Result<Arc<dyn Sources>, String> {
+            Err("not used".into())
+        }
+    }
+
+    fn file(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
+        let path = dir.join("study.tuile");
+        std::fs::write(&path, text).expect("a file");
+        path
+    }
+
+    /// A writer the log goes to, to be read back.
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("a log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Log;
+        fn make_writer(&'a self) -> Log {
+            self.clone()
+        }
+    }
+
+    fn named() -> String {
+        format!(
+            "[ion]\ntoken = \"{FAKE}\"\nterrain = 7\n\
+             [[ion.imagery]]\nkey = \"aerial\"\nname = \"Aerial\"\nasset = 2\n\
+             [[ion.imagery]]\nkey = \"far\"\nname = \"Far\"\n\
+             template = \"https://tiles.example/far/{{z}}/{{x}}/{{y}}.webp\"\n"
+        )
+    }
+
+    /// **A host under a configuration file reports the file's terrain and
+    /// layers**, not its own — what a window started with `--config` has.
+    #[test]
+    fn a_configured_host_reports_the_terrain_and_the_layers_the_file_names() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = file(dir.path(), &named());
+        let host = configured(Arc::new(Own), &path)
+            .map_err(|e| e.to_string())
+            .expect("configured");
+        assert_eq!(host.terrain().asset, 7, "the file's terrain");
+        let keys: Vec<String> = host.imagery().into_iter().map(|l| l.key).collect();
+        assert_eq!(keys, ["aerial", "far"], "the file's layers, not the host's");
+        assert_eq!(host.identity().config_section, "ion");
+    }
+
+    /// **A file that cannot be read is refused by name**, before anything
+    /// is wrapped.
+    #[test]
+    fn a_file_that_cannot_be_read_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let missing = dir.path().join("absent.tuile");
+        let error = configured(Arc::new(Own), &missing)
+            .err()
+            .expect("a refusal");
+        assert!(error.starts_with("absent.tuile: "), "{error}");
+        assert!(error.contains("cannot be read"), "{error}");
+    }
+
+    /// **A malformed file is refused naming the file and the key**, and the
+    /// message does not carry the token the file holds.
+    #[test]
+    fn a_malformed_file_is_refused_naming_the_file_and_the_key() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = file(
+            dir.path(),
+            &format!("[ion]\ntoken = \"{FAKE}\"\nterrain = \"x\"\n"),
+        );
+        let error = configured(Arc::new(Own), &path).err().expect("a refusal");
+        assert!(error.starts_with("study.tuile: ion.terrain: "), "{error}");
+        assert!(!error.contains(FAKE), "{error}");
+    }
+
+    /// **The token a file holds is in no log line** the function writes, nor
+    /// in the error of a file that is wrong.
+    #[test]
+    fn the_token_is_in_no_log_line() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let good = file(dir.path(), &named());
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(configured(Arc::new(Own), &good).is_ok());
+        });
+        let text = String::from_utf8(log.0.lock().expect("a log").clone()).expect("text");
+        assert!(!text.contains(FAKE), "{text}");
     }
 }

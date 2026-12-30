@@ -17,7 +17,7 @@ use crate::priority::{score, PriorityKey, Quantised, Urgency};
 use crate::sorted::SortedMap;
 use crate::state::{Mark, Slot};
 use crate::tier::{Presence, PresenceOracle, Tier};
-use crate::types::{sat_u32, Class, LayerId, Micros, Policy, Pressure, ResourceId, TileId};
+use crate::types::{sat_u32, Bytes, Class, LayerId, Micros, Policy, Pressure, ResourceId, TileId};
 use crate::view::Protection;
 use crate::Budget;
 
@@ -95,6 +95,7 @@ impl Budget {
                 q: tn.q,
                 class: tn.need.class,
                 level: tn.need.level,
+                mesh_bytes: tn.mesh_bytes(),
             },
         );
         if floor {
@@ -107,6 +108,7 @@ impl Budget {
                         q: tn.q,
                         class: Class::Drape,
                         level: tn.need.level,
+                        mesh_bytes: Bytes::ZERO,
                     },
                 );
             }
@@ -165,12 +167,20 @@ impl Budget {
                                     true
                                 } else {
                                     reads.deficit = true;
-                                    let gap = w.level.abs_diff(n);
-                                    let at = self.deficit_due(t, layer, tn, gap, finer);
-                                    if let Some(at) = at.filter(|at| *at > self.now) {
-                                        *reread = Some(reread.map_or(at, |r| r.min(at)));
+                                    if self.replacing(t, tiles) {
+                                        // Its replacement is loading: it
+                                        // serves only until its swap lands,
+                                        // not for the time the dwell
+                                        // expects (§5.3).
+                                        false
+                                    } else {
+                                        let gap = w.level.abs_diff(n);
+                                        let at = self.deficit_due(t, layer, tn, gap, finer);
+                                        if let Some(at) = at.filter(|at| *at > self.now) {
+                                            *reread = Some(reread.map_or(at, |r| r.min(at)));
+                                        }
+                                        at.is_some_and(|at| at <= self.now)
                                     }
-                                    at.is_some_and(|at| at <= self.now)
                                 }
                             }
                         };
@@ -190,6 +200,7 @@ impl Budget {
                             q: tn.q,
                             class: Class::Drape,
                             level: tn.need.level,
+                            mesh_bytes: Bytes::ZERO,
                         },
                     );
                 }
@@ -211,6 +222,7 @@ impl Budget {
                         q: tn.q,
                         class: Class::Drape,
                         level: tn.need.level,
+                        mesh_bytes: Bytes::ZERO,
                     },
                 );
             }
@@ -300,9 +312,25 @@ impl Budget {
                     q: tn.q,
                     class: Class::Sea,
                     level: tn.need.level,
+                    mesh_bytes: Bytes::ZERO,
                 },
             ));
         }
+    }
+
+    /// Whether tile `t` is being replaced: one of its quadtree children is
+    /// a blocker of its swap, loading to take its place. Read again when a
+    /// child's membership moves (`wants_pass`: a deficit reader is re-read
+    /// with its children).
+    fn replacing(&self, t: TileId, tiles: &SortedMap<TileId, TileNeed>) -> bool {
+        self.walk(4);
+        crate::held::geometric_children(t).is_some_and(|kids| {
+            kids.iter().any(|k| {
+                tiles
+                    .get(k)
+                    .is_some_and(|kn| kn.membership == Membership::Blocker)
+            })
+        })
     }
 
     /// [`crate::value::deficit_due`] for tile `t`'s layer `layer`.
@@ -364,6 +392,7 @@ impl Budget {
             q: Quantised::default(),
             class,
             level: self.arena.level(s),
+            mesh_bytes: Bytes::ZERO,
         })
     }
 

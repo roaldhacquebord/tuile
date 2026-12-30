@@ -42,6 +42,7 @@ pub fn sky_look(look: &tuile_film::Look) -> tuile_atmosphere::SkyLook {
             camera: look.camera,
         },
         exposure_ev: look.exposure_ev,
+        compensation_ev: look.compensation_ev,
         white_balance: look.white_balance.to_array(),
         highlight_knee: look.highlight_knee,
         // The film's exposure is one for the frame and its saturation its
@@ -59,5 +60,11 @@ pub fn sky_look(look: &tuile_film::Look) -> tuile_atmosphere::SkyLook {
         local_tone: tuile_atmosphere::tone::LocalTone::NONE,
         march_steps: look.march_steps,
         towns: look.towns,
+        // Not a film's: its resolve does not shade a photograph so, and
+        // its look has nothing to state it with. The viewer draws it only
+        // where a host's look states it.
+        photo_shade: None,
+        // Not a film's either: its meter reads the frame's own ground.
+        metered_over: None,
     }
 }

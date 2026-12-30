@@ -26,7 +26,7 @@
 //! | `tuile://goto?…&time=&timeOffset=&timeRate=` | also sets the scene's clock, as `--time`, `--time-offset` and `--time-rate` do: see below |
 //! | `tuile://north` | north up, about the point at the centre of the view |
 //! | `tuile://here` | centres on the current location (the system still asks the person) |
-//! | `tuile://view?freeze=on\|off&wireframe=on\|off&labels=on\|off&lighting=on\|off&diagnostic=normal\|unlit\|coverage\|geometry\|levels\|lag\|cap` | the display switches, and the diagnostic view `D` cycles; `labels` writes each tile's terrain and imagery levels on it (`T12 · I11→13`) and outlines the tiles, over the real picture and its imagery; the level views `levels`, `lag` and `cap` write them too, over their colours; `lighting` lights the ground by the sun and draws the air over it, or draws the imagery as sampled — off by default, kept for the next session (`crate::lighting`) |
+//! | `tuile://view?freeze=on\|off&wireframe=on\|off&labels=on\|off&lighting=on\|off&sea=on\|off&diagnostic=normal\|unlit\|coverage\|geometry\|levels\|lag\|cap` | the display switches, and the diagnostic view `D` cycles; `labels` writes each tile's terrain and imagery levels on it (`T12 · I11→13`) and outlines the tiles, over the real picture and its imagery; the level views `levels`, `lag` and `cap` write them too, over their colours; `lighting` lights the ground by the sun and draws the air over it, or draws the imagery as sampled — off by default, kept for the next session (`crate::lighting`); `sea` draws the procedural sea where the terrain says water — off by default, kept for the next session, and `on,swell=3,wind=240` states it (`crate::sea`) |
 //! | `tuile://tileset?asset=<n>&show=on\|off` | one of the host's 3D Tiles tilesets drawn over the globe, or not |
 //! | `tuile://imagery?name=<key>` | drapes another of the host's imagery layers; `name=next` takes the one after the present |
 //! | `tuile://compression?mode=off\|auto\|bc7\|astc` | how the imagery is held on the GPU, from now on and for the next session: `off` RGBA8, `auto` the best block format the device holds; every drape is prepared again in the new form, the old one drawn until its replacement is up |
@@ -303,6 +303,19 @@ pub(crate) enum Command {
     /// Light the ground, or draw it as sampled: the viewer's setting
     /// (`crate::lighting`), kept for the next session.
     Lighting(crate::lighting::Lighting),
+    /// Draw the procedural sea, or the imagery's water: the viewer's setting
+    /// (`crate::sea`), kept for the next session.
+    Sea(crate::sea::Sea),
+    /// How finely the ground is chosen, against the profile's own rule: 2 is
+    /// each tile as from half as far. Only a page asks it
+    /// (`WebViewer::detail`).
+    #[cfg(target_arch = "wasm32")]
+    Detail(f64),
+    /// How far beside the view the ground is chosen too, in degrees on every
+    /// side, over the traversal's own margin. Only a page asks it
+    /// (`WebViewer::margin`).
+    #[cfg(target_arch = "wasm32")]
+    Margin(f64),
     /// Put a link to the present view on the clipboard.
     CopyLink,
     /// Go where the link on the clipboard says, if it holds one.
@@ -354,10 +367,55 @@ pub(crate) enum Command {
     /// block format otherwise — and kept for the next session: see
     /// `crate::app::compression`.
     Compression(tuile_wgpu::ImageryCompression),
+    /// The scene being played ([`crate::scene::Played`]) played or paused,
+    /// and moved to a second of picture.
+    Scene(SceneAsk),
+}
+
+/// What `tuile://scene?playing=on|off&at=<seconds>` asks of a played scene:
+/// each part left out leaves what it says as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct SceneAsk {
+    /// Played, or paused.
+    pub(crate) playing: Option<bool>,
+    /// The second of picture to show, from the first.
+    pub(crate) at_s: Option<f64>,
+}
+
+/// The ask of a `scene` URL's `pairs`.
+fn scene_ask(pairs: &[(&str, &str)]) -> Result<SceneAsk, String> {
+    let mut ask = SceneAsk::default();
+    for (key, value) in pairs {
+        match *key {
+            "playing" => {
+                ask.playing = Some(match *value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("playing is on or off, not {value:?}")),
+                })
+            }
+            "at" => {
+                let seconds: f64 = value
+                    .parse()
+                    .map_err(|_| format!("at is a number of seconds, not {value:?}"))?;
+                if !(seconds.is_finite() && seconds >= 0.0) {
+                    return Err(format!("at is a second of picture, from 0, not {value:?}"));
+                }
+                ask.at_s = Some(seconds);
+            }
+            _ => return Err(format!("scene takes playing and at, not {key:?}")),
+        }
+    }
+    if ask == SceneAsk::default() {
+        return Err("scene takes playing=on|off, at=<seconds>, or both".to_owned());
+    }
+    Ok(ask)
 }
 
 /// Which of `layers` a person, a flag, a URL or a script means by `text`: a
-/// layer's key, or its name, in any case. One reading for all four.
+/// layer's key, its name, or the catalogue entry it stands for
+/// ([`crate::embed::ImageryChoice::same_as`]), in any case. One reading for
+/// all four.
 pub(crate) fn layer_named(
     layers: &[crate::embed::ImageryChoice],
     text: &str,
@@ -365,7 +423,13 @@ pub(crate) fn layer_named(
     let wanted = text.trim();
     layers
         .iter()
-        .position(|l| l.key.eq_ignore_ascii_case(wanted) || l.name.eq_ignore_ascii_case(wanted))
+        .position(|l| {
+            l.key.eq_ignore_ascii_case(wanted)
+                || l.name.eq_ignore_ascii_case(wanted)
+                || l.same_as
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+        })
         .ok_or_else(|| {
             let known: Vec<&str> = layers.iter().map(|l| l.key.as_str()).collect();
             format!(
@@ -385,6 +449,17 @@ pub(crate) fn layer_named(
 pub(crate) enum Request {
     Url(String),
     Do(Command),
+    /// A few words from the host onto the recording, on the frame being
+    /// drawn: what it did (`tuile_tape::session::NOTES_TOPIC`). Nothing
+    /// without a recording. A request of its own, not a [`Command`]: a
+    /// command is `Copy`, and these are words.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Note(String),
+    /// The most the page's next recordings in memory may hold, bytes, as
+    /// the page states it (`WebViewer::record`): held to the ceiling its
+    /// heap allows. Only a page records in memory.
+    #[cfg(target_arch = "wasm32")]
+    RecordBound(u64),
     /// A script's `set imagery to "…"`: a layer by key or name, still to be
     /// looked up in the host's list.
     Imagery(String),
@@ -755,6 +830,9 @@ pub(crate) fn parse_url_among(
                             _ => Err(format!("lighting is on or off, not {text:?}")),
                         };
                     }
+                    if *key == "sea" {
+                        return crate::sea::Sea::named(text).map(Command::Sea);
+                    }
                     let on = match *text {
                         "on" => true,
                         "off" => false,
@@ -769,6 +847,7 @@ pub(crate) fn parse_url_among(
                 })
                 .collect()
         }
+        "scene" => Ok(vec![Command::Scene(scene_ask(&pairs)?)]),
         _ => Err(format!("unknown command {name:?}")),
     }
 }
@@ -1000,6 +1079,17 @@ mod tests {
         assert!(layer_named(&[], "aerial").is_err());
     }
 
+    /// A layer that stands for a catalogue entry's map is found by that
+    /// entry's id too: a scene or a link that named the entry still opens
+    /// the map, listed once.
+    #[test]
+    fn a_layer_is_found_by_the_entry_it_stands_for() {
+        let mut layers = three_layers();
+        layers[1] = layers[1].clone().same_map_as("example.labelled");
+        assert_eq!(layer_named(&layers, "example.labelled"), Ok(1));
+        assert_eq!(layer_named(&layers, "Example.Labelled"), Ok(1));
+    }
+
     /// `snapshot` saves the picture, and takes nothing: a URL from outside
     /// does not choose where a file goes.
     #[test]
@@ -1007,6 +1097,31 @@ mod tests {
         assert_eq!(parse_url("tuile://snapshot"), Ok(vec![Command::Snapshot]));
         assert_eq!(parse_url("TUILE:snapshot/"), Ok(vec![Command::Snapshot]));
         assert!(parse_url("tuile://snapshot?folder=/etc").is_err());
+    }
+
+    /// `scene` plays, pauses and moves a played scene along; what it does
+    /// not say stays as it is, and it must say something.
+    #[test]
+    fn a_scene_url_plays_pauses_and_moves_the_scene() {
+        let ask = |playing, at_s| Ok(vec![Command::Scene(SceneAsk { playing, at_s })]);
+        assert_eq!(
+            parse_url("tuile://scene?playing=off"),
+            ask(Some(false), None)
+        );
+        assert_eq!(
+            parse_url("tuile://scene?playing=on&at=12.5"),
+            ask(Some(true), Some(12.5))
+        );
+        assert_eq!(parse_url("tuile://scene?at=0"), ask(None, Some(0.0)));
+        for refused in [
+            "tuile://scene",
+            "tuile://scene?playing=yes",
+            "tuile://scene?at=-1",
+            "tuile://scene?at=soon",
+            "tuile://scene?speed=2",
+        ] {
+            assert!(parse_url(refused).is_err(), "{refused}");
+        }
     }
 
     /// The imagery URL names one of the host's layers, or the next one, and
@@ -1804,6 +1919,27 @@ mod tests {
             ])
         );
         assert!(parse_url(&url("view?lighting=dim")).is_err());
+        let sea = crate::sea::Sea::default();
+        assert_eq!(
+            parse_url(&url("view?sea=on")),
+            Ok(vec![Command::Sea(sea.turned(true))])
+        );
+        assert_eq!(
+            parse_url(&url("view?sea=off&lighting=on")),
+            Ok(vec![
+                Command::Sea(sea),
+                Command::Lighting(crate::lighting::Lighting::On)
+            ])
+        );
+        assert_eq!(
+            parse_url(&url("view?sea=on,swell=3,wind=240")),
+            Ok(vec![Command::Sea(crate::sea::Sea {
+                drawn: true,
+                swell: 3.0,
+                wind_bearing_deg: 240.0
+            })])
+        );
+        assert!(parse_url(&url("view?sea=rough")).is_err());
         for wrong in [
             "tileset",
             "tileset?asset=7",

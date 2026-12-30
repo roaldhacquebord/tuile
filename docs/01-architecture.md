@@ -24,12 +24,15 @@ tuile/
 │   ├── tuile-sea/             # the procedural sea: its field, waves and shader
 │   ├── tuile-ui/              # on-screen controls (compass, tilt, zoom), no renderer
 │   ├── tuile-overlay/         # geometry a host hands a renderer to draw in the world
+│   ├── tuile-extension/       # what a host links to add its own pass over the picture: the contract, no renderer
 │   │   — scenes
 │   ├── tuile-scene/           # the scene document: model, refusals, canonical form, digest, schema; no I/O
 │   │   ├── web/               # tuile-scene-web: the model for browsers and Node (wasm-bindgen), and the npm package for JS and TS
 │   │   └── python/            # tuile-scene-python: the model for Python (PyO3), and the Python package
+│   ├── tuile-module/          # runs a scene's author module: WebAssembly, sandboxed, metered, deterministic
 │   │   — sources and transports
 │   ├── tuile-catalogue/       # map sources as data: the schema, its validation, a revalidating loader (no I/O)
+│   ├── tuile-geoid/           # heights above a geoid or a national datum made ellipsoidal: EGM96, offset grids fetched through the host
 │   ├── tuile-datasets/        # the dataset server's logic, no I/O: the catalogue read whole and conditionally
 │   ├── tuile-server/          # the dataset server: files and buckets under the catalogue, the interface over HTTP
 │   ├── tuile-cesium-ion/      # connector: asset endpoints, tokens, 3D Tiles, terrain, imagery
@@ -53,6 +56,9 @@ tuile/
 │   ├── tuile-film-native/     # a film rendered natively to an mp4
 │   ├── tuile-radiometry/      # radiometric harmonisation of imagery tiles
 │   ├── tuile-mp4/             # H.264 samples into an mp4, in memory
+│   │   — georeferenced rasters
+│   ├── tuile-raster/          # georeferenced rasters read from GeoTIFF files, and the coordinate systems that place them (native)
+│   ├── tuile-raster-bake/     # georeferenced rasters baked into quantized-mesh terrain and JPEG imagery PMTiles archives, memory bounded; the corridor's format (native)
 │   │   — the flight bench
 │   ├── tuile-bench-run/       # a headless run's frames encoded into its film while drawn, sample n frame n
 │   │   — storage and serving
@@ -91,7 +97,19 @@ tuile-ground     → thiserror, glam (f64), libm (pure, deterministic: no other 
                    no runtime, no I/O; see docs/explorations/ground-contract.md)
 tuile-b3dm       → serde_json, thiserror (pure codec, zero I/O)
 tuile-pnts       → serde_json, thiserror (pure codec, zero I/O)
-tuile-core       → tuile-budget (re-exported as `budget`), tuile-b3dm, serde, glam (f64), gltf, image, texcomp (no GPU feature), bytes,
+tuile-overlay    → glam, bytemuck (data and arithmetic: no other tuile crate, no GPU, no I/O; the
+                   ground a shape stands on is asked through its `DrawnGround` trait)
+tuile-raster     → tiff (deflate, LZW, JPEG only); flate2, weezl and image behind `test-support` (no other tuile
+                   crate; native only, not built for wasm32)
+tuile-raster-bake → tuile-raster, tuile-terrain, pmtiles (reader and writer only), image, sha2, toml, serde,
+                   serde_json, bytes (native only, not built for wasm32; the bench depends on it);
+                   tuile-tile-server, object_store and tokio only behind the optional feature `store`, which bakes a
+                   terrain layer into a tile store
+tuile-extension  → tuile-overlay, glam, bytemuck, serde, schemars, sha2; naga behind the `check` feature (the contract an
+                   extension is written against: no renderer, no GPU, no engine core; see docs/explorations/extensions.md)
+tuile-geoid      → egm96 (no default features), async-trait, bytes, url, thiserror (no other tuile
+                   crate; its grid fetched through the host's GridFetcher, which holds the cache)
+tuile-core       → tuile-budget (re-exported as `budget`), tuile-overlay (its drawn surface is a `DrawnGround`), tuile-b3dm, serde, glam (f64), gltf, image, texcomp (no GPU feature), bytes,
                    async-trait + futures (async traits), thiserror, tracing — NO runtime;
                    reqwest only behind the optional "http" feature, tokio only behind the
                    optional native feature "rt-tokio"
@@ -99,7 +117,8 @@ tuile-terrain    → tuile-core                      (all I/O through TileFetche
 tuile-planetary  → tuile-core, tuile-terrain       (generic over TerrainSource × ImageryProvider)
 tuile-camera, tuile-ui, tuile-atmosphere, tuile-sea → tuile-core (renderer-agnostic)
 tuile-cesium-ion, tuile-bing → tuile-core (+ terrain, planetary); the core does not know they exist
-tuile-scene      → tuile-atmosphere (its defaults, ranges and parameters); serde, schemars, yaml-rust2, sha2; specta behind the `types` feature
+tuile-scene      → tuile-atmosphere (its defaults, ranges and parameters), tuile-camera and tuile-overlay (a view's camera, a route's and a name's shapes on its picture), tuile-extension (the value types and the digest they share); serde, schemars, yaml-rust2, sha2; specta behind the `types` feature
+tuile-module     → tuile-scene (the interface a module implements), wasmi (the interpreter: pure Rust, builds for wasm32), sha2, serde_json, thiserror
 tuile-scene-web, tuile-scene-python → tuile-scene — the package's whole surface, its code and declarations written by the binding macros
 tuile-wgpu       → tuile-core, tuile-atmosphere, tuile-sea, tuile-overlay, wgpu, texcomp ("gpu"), bytemuck
 tuile-viewer     → tuile-wgpu, tuile-planetary, tuile-camera, tuile-ui, winit; native fetchers and

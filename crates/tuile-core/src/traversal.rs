@@ -9,7 +9,7 @@
 //! streaming sessions share one immutable tile arena (see
 //! `docs/10-crate-core.md`, « Décisions tranchées »).
 
-use crate::math::{Frustum, Occluder};
+use crate::math::{Frustum, Occluder, Plane};
 use crate::source::{Refine, TileId, TileTree};
 use glam::{DMat4, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,11 @@ pub struct ViewState {
     /// every point on screen is at least this fraction of its distance deep.
     /// See [`ViewState::sse_depth`].
     cos_corner: f64,
+    /// What this view casts for, when it is a casting view
+    /// ([`ViewState::casting`]): its frustum is then the sun's box.
+    casting: Option<Casting>,
+    /// Radians it culls wider by on every side ([`ViewState::widened_by`]).
+    widened: f64,
 }
 
 /// The least depth a tile's screen-space error is priced at, metres: the
@@ -113,10 +118,49 @@ pub struct ViewStateParams {
     /// Physical pixels per logical point; 1 when unsaid.
     #[serde(default = "unit_scale")]
     pub scale: f64,
+    /// What casts a shadow into the view, selected with what it sees
+    /// ([`ViewState::casting`]); none when unsaid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casting: Option<Casting>,
+    /// Radians the view culls wider by on every side
+    /// ([`ViewState::widened_by`]); 0 when unsaid.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub widened: f64,
 }
+
+/// What casts a shadow into a view, for [`ViewState::casting`]: the sun,
+/// and how far from the eye shadows are drawn
+/// ([`crate::sun_map::shadow_reach`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Casting {
+    /// Unit vector toward the sun, ECEF.
+    pub to_sun: DVec3,
+    /// How far from the eye shadows are drawn, metres.
+    pub reach: f64,
+    /// How far up the sun's rays from the ground seen a caster is selected,
+    /// metres ([`crate::sun_map::casters_sweep`]): under a low sun a range
+    /// shades ground much farther from it than shadows need be drawn from
+    /// the eye. None: as far as `reach`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<f64>,
+    /// The depth casters are priced at, metres, in steps about it by their
+    /// distance ([`crate::sun_map::caster_depth`]): how finely relief casts
+    /// then hardly depends on where the eye is, and a shadow does not jump
+    /// as the eye nears its ridge. What is on screen is
+    /// priced by the camera's own view too, and is as fine as either asks.
+    /// None: as the camera prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_at: Option<f64>,
+}
+
+pub use crate::sun_map::CASTING_RELIEF_M;
 
 fn unit_scale() -> f64 {
     1.0
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 impl ViewStateParams {
@@ -136,6 +180,8 @@ impl ViewStateParams {
             fovy_rad,
             fov: None,
             scale: 1.0,
+            casting: None,
+            widened: 0.0,
         }
     }
 }
@@ -146,7 +192,11 @@ impl From<ViewStateParams> for ViewState {
             Some(fov) => Self::from_fov(p.position, p.direction, p.up, p.viewport_px, fov),
             None => Self::perspective(p.position, p.direction, p.up, p.viewport_px, p.fovy_rad),
         };
-        view.with_scale(p.scale)
+        let view = view.with_scale(p.scale).widened_by(p.widened);
+        match p.casting {
+            Some(casting) => view.casting(casting),
+            None => view,
+        }
     }
 }
 
@@ -160,6 +210,8 @@ impl From<ViewState> for ViewStateParams {
             fovy_rad: v.fovy_rad,
             fov: v.fov,
             scale: v.scale,
+            casting: v.casting,
+            widened: v.widened,
         }
     }
 }
@@ -237,6 +289,8 @@ impl ViewState {
                 let up = libm::tan(fovy_rad / 2.0).abs();
                 cos_of_corner(aspect * up, up)
             },
+            casting: None,
+            widened: 0.0,
         }
     }
 
@@ -282,6 +336,8 @@ impl ViewState {
                 libm::tan(fov.left).abs().max(libm::tan(fov.right).abs()),
                 libm::tan(fov.up).abs().max(libm::tan(fov.down).abs()),
             ),
+            casting: None,
+            widened: 0.0,
         }
     }
 
@@ -353,6 +409,73 @@ impl ViewState {
         }
     }
 
+    /// The view that selects what casts a shadow into this one: priced as
+    /// this one prices (the same eye, focal and depth floor, so a caster
+    /// is drawn as finely as it would be on screen), culled by this one's
+    /// volume out to `casting.reach` swept toward the sun, as far as
+    /// `casting.sweep` — every plane
+    /// that faces away from the sun moved out by what the sweep reaches,
+    /// [`CASTING_RELIEF_M`] of relief over the sine of the sun's elevation
+    /// ([`crate::sun_map::casting_extension`]). What it holds is the ground
+    /// this view shows and whatever stands between that ground and the
+    /// sun: a ridge above the frame, a peak beside it, the slope behind the
+    /// camera when the sun is at its back — and little else, so that the
+    /// off-screen tiles it adds are the casters, not the surroundings.
+    ///
+    /// Traversed with the view itself (several views are a union), it adds
+    /// the relief that shades the ground seen without being on screen,
+    /// which the sun's map is drawn from. Selected from what the camera
+    /// sees alone, that relief enters the map as the camera turns to it
+    /// and leaves it as the camera turns away: its shadow appears and
+    /// vanishes from one frame to the next, cut straight at the tile's
+    /// edge.
+    ///
+    /// Unchanged when the sun is at or below the eye's horizon, when
+    /// `casting.reach` is not a distance, or when there is no sun to look
+    /// from: nothing casts.
+    pub fn casting(mut self, casting: Casting) -> Self {
+        let Some(to_sun) = casting.to_sun.try_normalize() else {
+            return self;
+        };
+        let reach = casting.reach;
+        if !(reach.is_finite() && reach > 0.0) {
+            return self;
+        }
+        // Nothing to reach toward: the sun at or below the eye's horizon.
+        let extension = match casting.sweep.filter(|sweep| sweep.is_finite()) {
+            Some(sweep) => crate::sun_map::sweep_extension(to_sun, self.position, sweep.max(reach)),
+            None => crate::sun_map::casting_extension(to_sun, self.position, reach),
+        };
+        if extension <= 0.0 {
+            return self;
+        }
+        let mut frustum = self.frustum;
+        // Shadows are drawn out to the reach: the far plane stands there.
+        let direction = self.direction.normalize();
+        frustum.planes[5] = Plane {
+            normal: -direction,
+            d: direction.dot(self.position) + reach,
+        };
+        // The sweep: a point of the volume moved up to `extension` toward
+        // the sun still satisfies every plane facing the sun, and fails a
+        // plane facing away by at most the extension's part along its
+        // normal — which that plane gives up.
+        for plane in &mut frustum.planes {
+            let along = plane.normal.dot(to_sun);
+            if along < 0.0 {
+                plane.d -= extension * along;
+            }
+        }
+        self.frustum = frustum;
+        self.casting = Some(casting);
+        self
+    }
+
+    /// What this view casts for, when it is a casting view.
+    pub fn casts(&self) -> Option<Casting> {
+        self.casting
+    }
+
     /// The same view culling `extra` radians wider on every side
     /// (`docs/explorations/budget-preload-by-expected-value.md` §2.2 a): a
     /// predicted pose's frustum widened by its spread. Only what is culled
@@ -364,7 +487,9 @@ impl ViewState {
         } else {
             0.0
         };
-        if extra == 0.0 {
+        // A casting view culls by the sun's box, which a field of view
+        // widened by a spread does not describe: the box stays.
+        if extra == 0.0 || self.casting.is_some() {
             return *self;
         }
         let limit = std::f64::consts::FRAC_PI_2 * 0.98;
@@ -375,6 +500,7 @@ impl ViewState {
         let proj = off_center_rh(-th, th, -tv, tv, 0.05, 1.0e10);
         ViewState {
             frustum: Frustum::from_view_proj(&(proj * view)),
+            widened: extra,
             ..*self
         }
     }
@@ -427,6 +553,16 @@ impl ViewState {
     /// Each view prices with its own depth: a stereo rig's need is the
     /// largest over its eyes (the traversal's `max`).
     pub fn sse_depth(&self, volume: &crate::math::BoundingVolume) -> f64 {
+        // A casting view's own, when it states one.
+        if let Some(at) = self
+            .casting
+            .and_then(|c| c.priced_at)
+            .filter(|at| *at > 0.0)
+        {
+            let away = volume.distance_to_point(self.position);
+            let at = crate::sun_map::caster_depth(at, away);
+            return at.max(SSE_NEAR_DEPTH);
+        }
         let distance = volume.distance_to_point(self.position);
         let (near, far) = volume.depth_range(self.position, self.direction);
         if far <= 0.0 {
@@ -456,7 +592,7 @@ fn off_center_rh(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f
 
 /// Selection configuration. Names and defaults follow the reference
 /// implementations so behaviour is comparable.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Refine a tile when its SSE exceeds this (pixels). Default 16.
     pub maximum_screen_space_error: f64,
@@ -588,6 +724,99 @@ pub struct Config {
     /// tile of the polar row of every level, and they all refine to the
     /// deepest one - about 1e8 tiles, and 20 GB.
     pub max_visits: u32,
+    /// Areas refined past what the screen-space error asks: see
+    /// [`DetailArea`]. None by default.
+    pub detail_areas: Vec<DetailArea>,
+}
+
+/// Written out rather than derived so that a configuration without detail
+/// areas prints exactly what it printed before they existed: a bake names
+/// its scene after this text ([`Config`] in the bake's settings), and an
+/// empty list must not rename every scene already baked.
+impl core::fmt::Debug for Config {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("Config");
+        d.field(
+            "maximum_screen_space_error",
+            &self.maximum_screen_space_error,
+        )
+        .field("forbid_holes", &self.forbid_holes)
+        .field("uniform_detail", &self.uniform_detail)
+        .field("uniform_detail_radius", &self.uniform_detail_radius)
+        .field("refine_hysteresis", &self.refine_hysteresis)
+        .field("cull", &self.cull)
+        .field("horizon_culling", &self.horizon_culling)
+        .field("loading_descendant_limit", &self.loading_descendant_limit)
+        .field("preload_ancestors", &self.preload_ancestors)
+        .field("preload_siblings", &self.preload_siblings)
+        .field("max_visits", &self.max_visits);
+        if !self.detail_areas.is_empty() {
+            d.field("detail_areas", &self.detail_areas);
+        }
+        d.finish()
+    }
+}
+
+/// Ground refined to a stated geometric error whatever its distance.
+///
+/// A tile's geometric error is its source's promise for the ground it
+/// stands for, and a terrain's is made for smooth ground: about a quarter
+/// of its sample spacing. Walls, domes and masts break that promise. Seen
+/// from a few kilometres, the screen-space error picks tiles whose vertices
+/// stand metres apart, and a building the source holds sharp melts into a
+/// mound. A scene or a host that knows where such ground is says so here:
+/// within the area, a visible tile whose geometric error exceeds
+/// [`Self::error_m`] is refined, at any distance, as far as the tree goes.
+///
+/// **Bounded.** An area adds at most [`Self::max_tiles`] tiles to a pass
+/// (counted as the children a refinement adds beyond the tile it
+/// replaces); past that, its refinements are declined and
+/// [`TraversalOutput::detail_declined`] counts them. The descent is
+/// depth-first and deterministic, so a capped area is capped the same way
+/// on every run. Only visible tiles are refined: culling comes first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailArea {
+    /// The area's centre, ECEF metres.
+    pub centre: DVec3,
+    /// Its radius in metres: a tile whose volume comes within it is in the
+    /// area.
+    pub radius_m: f64,
+    /// The geometric error, in metres, every tile of the area is refined
+    /// to at least. Zero: the finest the tree holds.
+    pub error_m: f64,
+    /// The most tiles the area may add to one pass.
+    pub max_tiles: u32,
+}
+
+impl DetailArea {
+    /// The area around a place given in degrees and metres above the
+    /// ellipsoid.
+    pub fn around(
+        lon_deg: f64,
+        lat_deg: f64,
+        height_m: f64,
+        radius_m: f64,
+        error_m: f64,
+        max_tiles: u32,
+    ) -> Self {
+        let centre = crate::geo::geodetic_to_ecef(crate::geo::Geodetic {
+            lon: lon_deg.to_radians(),
+            lat: lat_deg.to_radians(),
+            height: height_m,
+        });
+        Self {
+            centre,
+            radius_m,
+            error_m,
+            max_tiles,
+        }
+    }
+
+    /// Whether the area holds a tile of this volume and error that the
+    /// screen-space error left coarser than it wants.
+    fn wants(&self, volume: &crate::math::BoundingVolume, geometric_error: f64) -> bool {
+        geometric_error > self.error_m && volume.distance_to_point(self.centre) <= self.radius_m
+    }
 }
 
 impl Config {
@@ -645,6 +874,7 @@ impl Default for Config {
             preload_ancestors: true,
             preload_siblings: false,
             max_visits: DEFAULT_MAX_VISITS,
+            detail_areas: Vec::new(),
         }
     }
 }
@@ -793,6 +1023,14 @@ pub struct TraversalOutput {
     /// output is partial, and must not replace a complete one. Not in
     /// [`TraversalStats`], which crosses the wire.
     pub truncated: bool,
+    /// The tiles each [`Config::detail_areas`] added to this pass, in
+    /// order: what their [`DetailArea::max_tiles`] is counted against.
+    /// Not in [`TraversalStats`], which crosses the wire.
+    pub detail_added: Vec<u32>,
+    /// Refinements a [`DetailArea`] wanted and declined, its
+    /// [`DetailArea::max_tiles`] reached. Above zero: the area is wider, or
+    /// its error finer, than its bound allows.
+    pub detail_declined: u32,
 }
 
 impl TraversalOutput {
@@ -806,6 +1044,8 @@ impl TraversalOutput {
         self.unsettled.clear();
         self.stats = TraversalStats::default();
         self.truncated = false;
+        self.detail_added.clear();
+        self.detail_declined = 0;
     }
 }
 
@@ -991,15 +1231,17 @@ impl FootprintKey {
         };
         // A hundredth of that, at least a quarter of a metre, on a
         // logarithmic grid so that nearby distances share their quantum.
-        let quantum = (16.0 * (0.01 * away).max(0.25).log2()).round();
-        let q = (quantum / 16.0).exp2();
+        // libm, as `crate::geo`: what a pack selects is read off this grid,
+        // and is the same on every target.
+        let quantum = (16.0 * libm::log2((0.01 * away).max(0.25))).round();
+        let q = libm::exp2(quantum / 16.0);
         let cell = |v: f64| (v / q).round() as i64;
         let normal = |n: DVec3| [n.x, n.y, n.z].map(|c| (c * 512.0).round() as i32);
         FootprintKey {
             quantum: quantum as i32,
             position: [cell(p.x), cell(p.y), cell(p.z)],
             planes: view.frustum().planes.map(|pl| normal(pl.normal)),
-            focal: (16.0 * view.focal_px().max(1e-9).log2()).round() as i32,
+            focal: (16.0 * libm::log2(view.focal_px().max(1e-9))).round() as i32,
         }
     }
 }
@@ -1123,12 +1365,15 @@ fn sort_views(
         if !seen {
             continue;
         }
+        // A casting view is never priced uniformly: the relief it adds
+        // off screen is drawn as finely as its depth earns, not as finely
+        // as the nearest ground on screen.
         let d = match scene.uniform_distance {
-            Some(near) => {
+            Some(near) if v.casting.is_none() => {
                 let d = props.bounding_volume.distance_to_point(v.position());
                 near.max(d - (config.uniform_detail_radius - 1.0).max(0.0) * near)
             }
-            None => v.sse_depth(&props.bounding_volume),
+            _ => v.sse_depth(&props.bounding_volume),
         };
         let sse = v.screen_space_error(props.geometric_error, d + guess);
         if props.has_content && sse <= tau {
@@ -1904,6 +2149,37 @@ fn deepest_content_along(
 }
 
 /// Recursive visit over the abstract [`TileTree`].
+/// Whether a [`DetailArea`] refines a tile the screen-space error chose at
+/// its own level: the first area that wants it and still has room for the
+/// `children` it brings in place of one. Counted against that area.
+fn detail_refines(
+    config: &Config,
+    props: &crate::source::TileProperties,
+    children: usize,
+    out: &mut TraversalOutput,
+) -> bool {
+    let added = children.saturating_sub(1) as u32;
+    let mut declined = false;
+    for (k, area) in config.detail_areas.iter().enumerate() {
+        if !area.wants(&props.bounding_volume, props.geometric_error) {
+            continue;
+        }
+        if out.detail_added.len() < config.detail_areas.len() {
+            out.detail_added.resize(config.detail_areas.len(), 0);
+        }
+        if out.detail_added[k].saturating_add(added) > area.max_tiles {
+            declined = true;
+            continue;
+        }
+        out.detail_added[k] += added;
+        return true;
+    }
+    if declined {
+        out.detail_declined += 1;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit(
     tree: &dyn TileTree,
@@ -2043,11 +2319,11 @@ fn visit(
         // measured in; the interactive pass prices by view depth
         // (`ViewState::sse_depth`).
         let d = match uniform_distance {
-            Some(near) => {
+            Some(near) if v.casting.is_none() => {
                 let d = props.bounding_volume.distance_to_point(v.position());
                 near.max(d - (config.uniform_detail_radius - 1.0).max(0.0) * near)
             }
-            None => v.sse_depth(&props.bounding_volume),
+            _ => v.sse_depth(&props.bounding_volume),
         };
         let e = v.screen_space_error(props.geometric_error, d);
         if e > sse {
@@ -2111,6 +2387,9 @@ fn visit(
     // tell, the tile is a leaf: drawn, or asked for, at its level, until its
     // parent's heights land and make its volume exact.
     let refines = has_children && (least > threshold || !has_content);
+    // Or when a detail area wants it finer than its stated error says,
+    // within the area's bound.
+    let refines = refines || (has_children && detail_refines(config, &props, children.len(), out));
     if has_children && sse > threshold && !refines {
         crate::det!("tile", id = id.0, depth = depth, act = "guessed");
     }
@@ -4014,6 +4293,138 @@ pub(crate) mod tests {
         sel.iter().map(|(t, _)| *t).collect()
     }
 
+    /// A detail area refines the ground it holds to its stated error at any
+    /// distance, and nothing else; past its bound it declines, and says so.
+    /// Seen on a film of a summit station: from three kilometres the
+    /// screen-space error chose tiles of metres between vertices over walls
+    /// the source held sharp.
+    #[test]
+    fn a_detail_area_refines_its_ground_whatever_the_distance_within_its_bound() {
+        // Far away, refined twice: a tile of error 20, four of error 10,
+        // each over two leaves.
+        let deep = |x: f64| {
+            Node::sphere(x, 0.0, 0.0, 30.0, 20.0)
+                .refine(Refine::Replace)
+                .with(
+                    (0..4)
+                        .map(|_| {
+                            Node::sphere(x, 0.0, 0.0, 10.0, 10.0).with(vec![
+                                Node::sphere(x, 0.0, 0.0, 5.0, 0.0),
+                                Node::sphere(x, 0.0, 0.0, 5.0, 0.0),
+                            ])
+                        })
+                        .collect(),
+                )
+        };
+        let ts = TestTree::new(
+            Node::sphere(2000.0, 0.0, 0.0, 5000.0, 200.0)
+                .refine(Refine::Replace)
+                .empty()
+                .with(vec![deep(0.0), deep(4000.0)]),
+        );
+        let leaves = |branch: usize| -> Vec<TileId> {
+            let b = ts.tile(ts.root()).children[branch];
+            ts.tile(b)
+                .children
+                .iter()
+                .flat_map(|c| ts.tile(*c).children.clone())
+                .collect()
+        };
+        let middles = |branch: usize| {
+            ts.tile(ts.tile(ts.root()).children[branch])
+                .children
+                .clone()
+        };
+        let view = ViewState::perspective(
+            dvec3(0.0, 0.0, 300.0),
+            dvec3(0.8, 0.0, -0.6),
+            dvec3(0.0, 0.0, 1.0),
+            dvec2(1000.0, 1000.0),
+            100f64.to_radians(),
+        );
+        let (residency, last) = (ResidentSet::default(), HashSet::new());
+        let pass = |config: &Config| run_with(&ts, &residency, &[view], config, &last);
+        let wants = |out: &TraversalOutput| -> HashSet<TileId> {
+            out.requests.iter().map(|r| r.tile).collect()
+        };
+        let area = |error_m: f64, max_tiles: u32| DetailArea {
+            centre: dvec3(4000.0, 0.0, 0.0),
+            radius_m: 50.0,
+            error_m,
+            max_tiles,
+        };
+
+        let plain = pass(&Config::default());
+        assert!(
+            middles(1).iter().all(|t| !wants(&plain).contains(t)),
+            "far ground holds at its coarse level without an area"
+        );
+
+        let finest = pass(&Config {
+            detail_areas: vec![area(0.0, 1000)],
+            ..Config::default()
+        });
+        assert!(
+            leaves(1).iter().all(|t| wants(&finest).contains(t)),
+            "an area of error 0 refines its ground to the finest the tree holds"
+        );
+        let near: Vec<TileId> = middles(0).into_iter().chain(leaves(0)).collect();
+        assert_eq!(
+            near.iter()
+                .map(|t| wants(&finest).contains(t))
+                .collect::<Vec<_>>(),
+            near.iter()
+                .map(|t| wants(&plain).contains(t))
+                .collect::<Vec<_>>(),
+            "ground outside the area is priced as before"
+        );
+        assert_eq!(finest.detail_added, vec![3 + 4]);
+        assert_eq!(finest.detail_declined, 0);
+
+        let finer = pass(&Config {
+            detail_areas: vec![area(10.0, 1000)],
+            ..Config::default()
+        });
+        assert!(
+            middles(1).iter().all(|t| wants(&finer).contains(t))
+                && leaves(1).iter().all(|t| !wants(&finer).contains(t)),
+            "an area of error 10 stops at the tiles of error 10"
+        );
+
+        let bounded = pass(&Config {
+            detail_areas: vec![area(0.0, 3)],
+            ..Config::default()
+        });
+        assert!(
+            middles(1).iter().all(|t| wants(&bounded).contains(t))
+                && leaves(1).iter().all(|t| !wants(&bounded).contains(t)),
+            "past its bound an area refines no further"
+        );
+        assert_eq!(bounded.detail_added, vec![3]);
+        assert_eq!(bounded.detail_declined, 4);
+    }
+
+    /// A configuration without detail areas prints what it printed before
+    /// they existed: a bake names its scene after this text.
+    #[test]
+    fn a_configuration_without_detail_areas_prints_as_before() {
+        let printed = format!("{:?}", Config::default());
+        assert_eq!(
+            printed,
+            "Config { maximum_screen_space_error: 16.0, forbid_holes: true, \
+             uniform_detail: false, uniform_detail_radius: 8.0, refine_hysteresis: 0.15, \
+             cull: true, horizon_culling: true, loading_descendant_limit: 20, \
+             preload_ancestors: true, preload_siblings: false, max_visits: 250000 }"
+        );
+        let with = Config {
+            detail_areas: vec![DetailArea::around(
+                0.1418, 42.9366, 2935.0, 250.0, 0.0, 4096,
+            )],
+            ..Config::default()
+        };
+        assert!(format!("{with:?}").contains("detail_areas: [DetailArea {"));
+    }
+
     /// The uniform-detail decree: with the flag on, a branch thousands of
     /// units away refines exactly as deep as the one under the camera. With
     /// it off (the default), the far branch holds at its coarse level — the
@@ -5284,5 +5695,270 @@ mod ahead_tests {
         assert!(!out.truncated, "{:?}", out.stats);
         assert!(needs.visited <= config.max_visits / AHEAD_VISITS_DIVISOR);
         assert!(needs.truncated, "{needs:?}");
+    }
+}
+
+#[cfg(test)]
+mod casting_tests {
+    use super::*;
+    use crate::math::Sphere;
+    use glam::{dvec2, dvec3};
+
+    /// A camera ten kilometres over null island, looking north and down
+    /// at 45°, and the sun 45° up in the east.
+    fn scene() -> (ViewState, DVec3) {
+        let up = dvec3(1.0, 0.0, 0.0);
+        let (east, north) = (dvec3(0.0, 1.0, 0.0), dvec3(0.0, 0.0, 1.0));
+        let eye = up * (6_378_137.0 + 10_000.0);
+        let direction = (north - up).normalize();
+        let view = ViewState::perspective(
+            eye,
+            direction,
+            up,
+            dvec2(1080.0, 1920.0),
+            60f64.to_radians(),
+        );
+        ((view), (up + east).normalize())
+    }
+
+    fn sphere(center: DVec3) -> Sphere {
+        Sphere {
+            center,
+            radius: 500.0,
+        }
+    }
+
+    fn same_frustum(a: &Frustum, b: &Frustum) -> bool {
+        a.planes
+            .iter()
+            .zip(&b.planes)
+            .all(|(p, q)| (p.normal - q.normal).length() < 1e-9 && (p.d - q.d).abs() < 1e-3)
+    }
+
+    #[test]
+    fn a_casting_view_holds_the_relief_between_the_sun_and_the_ground_seen() {
+        let (view, to_sun) = scene();
+        let casting = view.casting(Casting {
+            to_sun,
+            reach: 100_000.0,
+            sweep: None,
+            priced_at: None,
+        });
+        assert_eq!(
+            casting.casts(),
+            Some(Casting {
+                to_sun,
+                reach: 100_000.0,
+                sweep: None,
+                priced_at: None,
+            })
+        );
+        // Ground on screen, where the view's axis meets it.
+        let ground = view.position() + view.direction() * 14_000.0;
+        assert!(view.frustum().intersects_sphere(&sphere(ground)));
+        assert!(casting.frustum().intersects_sphere(&sphere(ground)));
+        // A peak twelve kilometres up the sun's ray from it: off screen,
+        // and between the sun and that ground — in the casting view.
+        let peak = ground + to_sun * 12_000.0;
+        assert!(!view.frustum().intersects_sphere(&sphere(peak)));
+        assert!(casting.frustum().intersects_sphere(&sphere(peak)));
+        // Past the relief a shadow can be cast from: not in it.
+        let too_far = ground + to_sun * 40_000.0;
+        assert!(!casting.frustum().intersects_sphere(&sphere(too_far)));
+        // Twenty kilometres behind the camera, on no ray to the ground
+        // seen: not in it.
+        let behind = view.position() - dvec3(0.0, 0.0, 20_000.0);
+        assert!(!view.frustum().intersects_sphere(&sphere(behind)));
+        assert!(!casting.frustum().intersects_sphere(&sphere(behind)));
+        // Beside the eye, away from the sun: nothing it shades is seen.
+        let beside = view.position() - dvec3(0.0, 8_000.0, 0.0);
+        assert!(!casting.frustum().intersects_sphere(&sphere(beside)));
+        // Past the reach: not drawn, not selected.
+        let past = view.position() + view.direction() * 120_000.0;
+        assert!(view.frustum().intersects_sphere(&sphere(past)));
+        assert!(!casting.frustum().intersects_sphere(&sphere(past)));
+    }
+
+    /// A valley at half past eight on a winter morning, the sun 3.1° up: the
+    /// ridge that shades it stands fifteen kilometres away, off screen. Swept
+    /// no farther than shadows are drawn, the view held it only while some
+    /// other tile did, and a whole slope was lit from one frame to the next.
+    #[test]
+    fn a_low_sun_is_shaded_by_a_range_farther_than_shadows_are_drawn() {
+        let up = dvec3(1.0, 0.0, 0.0);
+        let (east, north) = (dvec3(0.0, 1.0, 0.0), dvec3(0.0, 0.0, 1.0));
+        let height = 220.0;
+        let view = ViewState::perspective(
+            up * (6_378_137.0 + height),
+            (north - up * 0.12).normalize(),
+            up,
+            dvec2(1080.0, 1920.0),
+            66f64.to_radians(),
+        );
+        let low = 3.1f64.to_radians();
+        let to_sun = east * low.cos() + up * low.sin();
+        let reach = crate::sun_map::casters_reach(height);
+        let ground = view.position() + north * 3_800.0 - up * 200.0;
+        let ridge = ground + to_sun * 15_400.0;
+        let held = |sweep| {
+            let casting = view.casting(Casting {
+                to_sun,
+                reach,
+                sweep,
+                priced_at: None,
+            });
+            casting.frustum().intersects_sphere(&sphere(ridge))
+        };
+        assert!(!held(None));
+        assert!(held(Some(crate::sun_map::casters_sweep(height))));
+        // Less than the reach is no sweep at all: the reach stands.
+        let near = ground + to_sun * 9_000.0;
+        let short = view.casting(Casting {
+            to_sun,
+            reach,
+            sweep: Some(10.0),
+            priced_at: None,
+        });
+        assert!(short.frustum().intersects_sphere(&sphere(near)));
+    }
+
+    #[test]
+    fn a_casting_view_prices_as_its_camera() {
+        let (view, to_sun) = scene();
+        let casting = view.casting(Casting {
+            to_sun,
+            reach: 100_000.0,
+            sweep: None,
+            priced_at: None,
+        });
+        let volume = crate::math::BoundingVolume::Sphere(sphere(
+            view.position() + view.direction() * 14_000.0 + to_sun * 12_000.0,
+        ));
+        assert_eq!(casting.sse_depth(&volume), view.sse_depth(&volume));
+        assert_eq!(
+            casting.screen_space_error(20.0, 14_000.0),
+            view.screen_space_error(20.0, 14_000.0)
+        );
+        assert_eq!(casting.position(), view.position());
+        assert_eq!(casting.half_angles(), view.half_angles());
+    }
+
+    #[test]
+    fn a_casters_level_stops_depending_on_the_eye() {
+        let (view, to_sun) = scene();
+        let casting = view.casting(Casting {
+            to_sun,
+            reach: 20_000.0,
+            sweep: Some(40_000.0),
+            priced_at: Some(12_000.0),
+        });
+        let at = |d: f64| {
+            crate::math::BoundingVolume::Sphere(sphere(view.position() + view.direction() * d))
+        };
+        // Two ridges the picture prices apart, cast alike.
+        for (one, other, depth) in [
+            (100.0, 1_900.0, 3_000.0),
+            (4_000.0, 11_000.0, 12_000.0),
+            (13_500.0, 39_000.0, 48_000.0),
+        ] {
+            assert_eq!(casting.sse_depth(&at(one)), depth);
+            assert_eq!(casting.sse_depth(&at(other)), depth);
+        }
+        assert!(view.sse_depth(&at(14_000.0)) > 10_000.0);
+    }
+
+    #[test]
+    fn without_a_sun_up_a_view_casts_for_nothing() {
+        let (view, to_sun) = scene();
+        for (to_sun, reach) in [
+            (DVec3::ZERO, 100_000.0),
+            (-to_sun, 100_000.0),
+            (to_sun, 0.0),
+            (to_sun, f64::NAN),
+        ] {
+            let same = view.casting(Casting {
+                to_sun,
+                reach,
+                sweep: None,
+                priced_at: None,
+            });
+            assert_eq!(same.casts(), None, "{to_sun} {reach}");
+            assert!(same_frustum(same.frustum(), view.frustum()));
+        }
+        // Widening a casting view keeps its box.
+        let casting = view.casting(Casting {
+            to_sun,
+            reach: 100_000.0,
+            sweep: None,
+            priced_at: None,
+        });
+        assert!(same_frustum(
+            casting.widened_by(0.2).frustum(),
+            casting.frustum()
+        ));
+    }
+
+    #[test]
+    fn the_casting_travels_with_the_params() {
+        let (view, to_sun) = scene();
+        let casting = view.casting(Casting {
+            to_sun,
+            reach: 100_000.0,
+            sweep: None,
+            priced_at: None,
+        });
+        let params = ViewStateParams::from(casting);
+        assert!(params.casting.is_some());
+        let json = serde_json::to_string(&params).expect("json");
+        let back: ViewStateParams = serde_json::from_str(&json).expect("params");
+        let again = ViewState::from(back);
+        assert!(same_frustum(again.frustum(), casting.frustum()));
+        assert_eq!(again.casts(), casting.casts());
+        // A view without says nothing of it.
+        let plain = serde_json::to_string(&ViewStateParams::from(view)).expect("json");
+        assert!(!plain.contains("casting"), "{plain}");
+    }
+}
+
+#[cfg(test)]
+mod widening_tests {
+    use super::*;
+    use glam::{dvec2, dvec3};
+
+    /// A camera ten kilometres over null island, looking north and down
+    /// at 45°.
+    fn view() -> ViewState {
+        let up = dvec3(1.0, 0.0, 0.0);
+        let north = dvec3(0.0, 0.0, 1.0);
+        let eye = up * (6_378_137.0 + 10_000.0);
+        let direction = (north - up).normalize();
+        ViewState::perspective(
+            eye,
+            direction,
+            up,
+            dvec2(1080.0, 1920.0),
+            60f64.to_radians(),
+        )
+    }
+
+    fn same_frustum(a: &Frustum, b: &Frustum) -> bool {
+        a.planes
+            .iter()
+            .zip(&b.planes)
+            .all(|(p, q)| (p.normal - q.normal).length() < 1e-9 && (p.d - q.d).abs() < 1e-3)
+    }
+
+    /// A widened view crosses a wire as wide as it was, and one that is not
+    /// says nothing of it.
+    #[test]
+    fn the_widening_travels_with_the_params() {
+        let view = view();
+        let wide = view.widened_by(0.2);
+        assert!(!same_frustum(wide.frustum(), view.frustum()));
+        let json = serde_json::to_string(&wide).expect("json");
+        let back: ViewState = serde_json::from_str(&json).expect("a view");
+        assert!(same_frustum(back.frustum(), wide.frustum()));
+        let plain = serde_json::to_string(&view).expect("json");
+        assert!(!plain.contains("widened"), "{plain}");
     }
 }

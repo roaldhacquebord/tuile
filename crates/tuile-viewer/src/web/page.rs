@@ -120,11 +120,15 @@ fn start_viewer_with(
     let (_, layers) = options.sources.choices().map_err(|e| JsError::new(&e))?;
     // Per viewer, for the viewer's life and a little past it: a few strings.
     let layers: &'static [crate::embed::ImageryChoice] = Box::leak(layers.into_boxed_slice());
+    // The scene the page opens on, under the page's own view, time and
+    // lighting.
+    let scene = options.scene().map_err(|e| JsError::new(&e))?;
     let asked = options
         .view
         .map(super::options::ViewSpec::view)
         .transpose()
-        .map_err(|e| JsError::new(&e))?;
+        .map_err(|e| JsError::new(&e))?
+        .or(scene.as_ref().and_then(|scene| scene.view));
     // A view the page names is the view, as the flags are a desktop's; with
     // none, the viewer opens where it was left, as an application started
     // from its icon does.
@@ -149,9 +153,29 @@ fn start_viewer_with(
         super::system::compression_kept(&options.name).unwrap_or(options.imagery_compression);
     // Whether the ground is lit: what the page said, else what the person
     // last chose in the menu, else off — the desktop's order.
-    let lighting = options.lighting(|| super::system::lighting_kept(&options.name));
+    let lit = scene.as_ref().is_some_and(|scene| scene.lit);
+    let lighting = if lit {
+        crate::lighting::Lighting::On
+    } else {
+        options.lighting(|| super::system::lighting_kept(&options.name))
+    };
+    // The procedural sea, in the same order.
+    let sea = options.sea(|| super::system::sea_kept(&options.name));
     let handheld = options.profile == ProfileChoice::Handheld;
-    let profile = Profile::browser(handheld, options.device_memory);
+    let (profile, held) =
+        Profile::for_a_page(handheld, options.device_memory, options.gpu_memory_mib);
+    if let Some(stated) = held {
+        tracing::warn!(
+            stated_mib = stated >> 20,
+            given_mib = profile.gpu_bytes >> 20,
+            "the ground's memory the page states is held to what a tab and this device allow"
+        );
+    }
+    super::system::ground_memory(profile.gpu_bytes, held.is_some());
+    super::system::tell_every_picture(options.pictures);
+    // What a recording in memory may hold at most, from the heap the
+    // ground leaves (`crate::recording::memory_ceiling`).
+    let record_ceiling = crate::recording::memory_ceiling(profile.gpu_bytes);
     tracing::info!(
         handheld,
         gpu_mib = profile.gpu_bytes >> 20,
@@ -169,6 +193,7 @@ fn start_viewer_with(
         sources: options.sources.clone(),
         profile: options.profile,
         device_memory: options.device_memory,
+        gpu_memory_mib: options.gpu_memory_mib,
         decode_workers: options.decode_workers,
         compression,
         telemetry: options.telemetry.clone(),
@@ -183,9 +208,17 @@ fn start_viewer_with(
     super::imagery::begin();
     let launch = session::start(&plan);
     let retries = Retries::new(move || session::start(&plan));
-    let clock = options.clock().map_err(|e| JsError::new(&e))?;
+    let clock = match scene.as_ref().and_then(|scene| scene.clock) {
+        Some(clock) => clock,
+        None => options.clock().map_err(|e| JsError::new(&e))?,
+    };
+    let (air, compensation_ev, played) = match scene {
+        Some(scene) => (scene.air, scene.compensation_ev, scene.played),
+        None => (tuile_atmosphere::AirTuning::default(), None, None),
+    };
     let max_altitude = options.max_altitude().map_err(|e| JsError::new(&e))?;
     let tileset_filter = options.tileset_filter().map_err(|e| JsError::new(&e))?;
+    let steep_faces = options.steep_faces().map_err(|e| JsError::new(&e))?;
     let config = ViewerConfig {
         controller: CameraController::new(view.camera())
             .with_min_altitude(1.0)
@@ -198,7 +231,9 @@ fn start_viewer_with(
         requests: crate::desktop::listen(),
         remembers,
         clock,
-        air: tuile_atmosphere::AirTuning::default(),
+        air,
+        compensation_ev,
+        played,
         pinned_level: Some(profile.pinned_level),
         profile,
         retries: Some(retries),
@@ -207,6 +242,8 @@ fn start_viewer_with(
             // The wheel zooms the globe, not the page around it.
             .with_prevent_default(true),
         controls: options.ui,
+        air_toggle: options.air_toggle,
+        refining_indicator: options.refining_indicator,
         backends: Some(options.backend.backends()),
         // The person's or the host's choice: resolved against the page's
         // adapter when its device comes up, and passed to the worker in its
@@ -214,13 +251,25 @@ fn start_viewer_with(
         imagery_compression: compression,
         imagery_encode_level: options.imagery_encode_level,
         lighting,
-        // A page has no file to record into.
-        record: Default::default(),
+        sea,
+        // The page's menu has it, on a phone too.
+        // A page has no file to record into from the start: a recording is
+        // asked for ([`WebViewer::record`]), made in memory, and handed back
+        // as bytes. Its pictures are a page's: few and small.
+        // No tape to fly either: a page replays nothing from the start.
+        record: crate::recording::RecordSettings {
+            pictures: crate::recording::PictureSettings::for_a_page(),
+            memory_ceiling: Some(record_ceiling),
+            ..Default::default()
+        },
         tilesets: offered,
         tilesets_on,
-        tileset_detail: Vec::new(),
+        tileset_fit: Vec::new(),
         tileset_filter,
+        steep_faces,
         keeps_choices: true,
+        // A page's passes come through its frame host.
+        extensions: Vec::new(),
     };
     let app = App::new(config, launch);
     let id = CURRENT.with(|c| c.get()) + 1;
@@ -353,6 +402,57 @@ impl WebViewer {
         self.wake(Wake::Poke(self.id))
     }
 
+    /// Records the session, or closes the recording.
+    ///
+    /// A recording is a session's tape (`tuile_tape::session`), made in
+    /// memory: every frame's camera and context, the atmosphere's state, the
+    /// input, a few pictures a second read back from the GPU, the notes
+    /// ([`WebViewer::note`]) and, once a second, the picture's progress.
+    /// Closed, it reaches the page as a `recording` event with the MCAP
+    /// file's bytes; the page saves them where it likes. It is closed too
+    /// when the viewer is destroyed, and when it holds its bound: `bound_mib`
+    /// if the page states one, held to what the page's heap allows, else
+    /// that. The event says why it was closed (`asked` or `bound`).
+    pub fn record(&self, on: bool, bound_mib: Option<f64>) -> Result<(), JsError> {
+        if self.current() {
+            if let Some(mib) = bound_mib {
+                if !(mib.is_finite() && mib > 0.0) {
+                    return Err(JsError::new(&format!(
+                        "a recording's bound is a number of MiB above 0, got {mib}"
+                    )));
+                }
+                let bytes = (mib * (1u64 << 20) as f64) as u64;
+                crate::desktop::queue(Request::RecordBound(bytes));
+            }
+            crate::desktop::queue(Request::Do(Command::Record(on)));
+        }
+        self.wake(Wake::Poke(self.id))
+    }
+
+    /// Drapes another of the page's imagery layers (`sources.imagery`), by
+    /// its key or its name, from now on — as the menu's View > Imagery does.
+    /// The ground stays covered: each tile wears its old picture until the
+    /// new one can be drawn. A name no layer has is reported in the log, and
+    /// changes nothing.
+    pub fn imagery(&self, layer: &str) -> Result<(), JsError> {
+        if self.current() {
+            crate::desktop::queue(Request::Imagery(layer.to_owned()));
+        }
+        self.wake(Wake::Poke(self.id))
+    }
+
+    /// Draws the procedural sea where the terrain says water (`on`), or the
+    /// imagery's own water (`off`), from now on and for the next session —
+    /// as the menu's View > Procedural Sea does. `on,swell=3,wind=240` says
+    /// its state too.
+    pub fn sea(&self, mode: &str) -> Result<(), JsError> {
+        let sea = crate::sea::Sea::named(mode).map_err(|why| JsError::new(&why))?;
+        if self.current() {
+            crate::desktop::queue(Request::Do(Command::Sea(sea)));
+        }
+        self.wake(Wake::Poke(self.id))
+    }
+
     /// Lights the ground (`on`) or draws the imagery as sampled (`off`),
     /// from now on and for the next session — as the menu's View >
     /// Lighting does. An unknown word is an error that says so.
@@ -371,16 +471,55 @@ impl WebViewer {
     /// same bounds. A key or a value the link would refuse is an error
     /// naming it, and nothing changes.
     pub fn budget(&self, query: &str) -> Result<(), JsError> {
-        let url = format!(
-            "{}://budget?{}",
-            crate::steer::scheme(),
-            query.trim_start_matches('?')
-        );
-        let commands = crate::steer::parse_url(&url).map_err(|e| JsError::new(&e))?;
+        self.link("budget", query)
+    }
+
+    /// Plays, pauses or moves along the scene the page opened on, as a
+    /// `tuile://scene?…` link does a desktop's: `query` is the link's query
+    /// — `playing=off`, `at=12.5`, `playing=on&at=0` — read by the same
+    /// parser. A key or a value the link would refuse is an error naming
+    /// it, and nothing changes.
+    pub fn scene(&self, query: &str) -> Result<(), JsError> {
+        self.link("scene", query)
+    }
+
+    /// How finely the ground is chosen from now on, against the profile's own
+    /// rule: 1 as it is, 2 each tile as from half as far, within [0.25, 4]. A
+    /// page averaging pictures taken at several details turns a tile's change
+    /// of level, seen from a moving camera, into as many small ones.
+    pub fn detail(&self, times: f64) -> Result<(), JsError> {
+        if !(times.is_finite() && times > 0.0) {
+            return Err(JsError::new(&format!(
+                "detail is a number over 0, not {times}"
+            )));
+        }
         if self.current() {
-            for command in commands {
-                crate::desktop::queue(Request::Do(command));
-            }
+            crate::desktop::queue(Request::Do(Command::Detail(times)));
+        }
+        self.wake(Wake::Poke(self.id))
+    }
+
+    /// How far beside the view the ground is chosen from now on, in degrees on
+    /// every side over the viewer's own margin, within [0, 45]; 0 as it
+    /// opens. A view moved fast close to the ground shows no bare globe at
+    /// its edges, for the tiles this adds to what is loaded and drawn.
+    pub fn margin(&self, degrees: f64) -> Result<(), JsError> {
+        if !(degrees.is_finite() && degrees >= 0.0) {
+            return Err(JsError::new(&format!(
+                "margin is a number of degrees, 0 or more, not {degrees}"
+            )));
+        }
+        if self.current() {
+            crate::desktop::queue(Request::Do(Command::Margin(degrees)));
+        }
+        self.wake(Wake::Poke(self.id))
+    }
+
+    /// Puts a few words of the page's onto the recording, on the frame being
+    /// drawn: what the page did. Nothing without a recording.
+    pub fn note(&self, text: &str) -> Result<(), JsError> {
+        if self.current() {
+            crate::desktop::queue(Request::Note(text.to_owned()));
         }
         self.wake(Wake::Poke(self.id))
     }
@@ -392,6 +531,22 @@ impl WebViewer {
             super::system::disconnect();
         }
         self.wake(Wake::Destroy(self.id))
+    }
+
+    /// Does what the link `tuile://<what>?<query>` asks.
+    fn link(&self, what: &str, query: &str) -> Result<(), JsError> {
+        let url = format!(
+            "{}://{what}?{}",
+            crate::steer::scheme(),
+            query.trim_start_matches('?')
+        );
+        let commands = crate::steer::parse_url(&url).map_err(|e| JsError::new(&e))?;
+        if self.current() {
+            for command in commands {
+                crate::desktop::queue(Request::Do(command));
+            }
+        }
+        self.wake(Wake::Poke(self.id))
     }
 
     /// Whether this is the viewer of the moment.

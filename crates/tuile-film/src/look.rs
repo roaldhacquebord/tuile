@@ -137,6 +137,11 @@ pub struct Look {
     pub to_sun: Vec3,
     /// Exposure in stops.
     pub exposure_ev: f32,
+    /// Stops the film is opened by over what the camera meters under
+    /// [`Look::atmosphere`], added to each frame's own
+    /// ([`tuile_atmosphere::ReferenceIllumination::compensation_ev`]): the
+    /// whole picture alike, a photographed ground with the sky.
+    pub compensation_ev: f32,
     pub imagery: Imagery,
     /// The picture's contrast: a power on its luminance about middle grey
     /// (0.18), applied after exposure. One is none.
@@ -238,6 +243,7 @@ impl Default for Look {
             // An unoriented distant light shines along −Z.
             to_sun: Vec3::Z,
             exposure_ev: 1.0,
+            compensation_ev: 0.0,
             imagery: Imagery::Decoded,
             contrast: 1.0,
             saturation: 1.0,
@@ -310,6 +316,7 @@ impl Look {
             atmosphere: self.atmosphere.map(|_| air.params),
             reflectance: t.reflectance.unwrap_or(self.reflectance),
             exposure_ev: t.exposure_ev.unwrap_or(self.exposure_ev),
+            compensation_ev: t.compensation_ev.unwrap_or(self.compensation_ev),
             contrast: t.contrast.unwrap_or(self.contrast),
             saturation: t.saturation.unwrap_or(self.saturation),
             sun: t.sun_light.map_or(self.sun, Vec3::from_array),
@@ -422,6 +429,19 @@ impl FrameLight {
             instant: None,
             saturation: 1.0,
         }
+    }
+
+    /// The light of an instant, Unix seconds UTC: the sun of it from the
+    /// Earth's centre (a planet's radius at an astronomical unit is
+    /// 0.0025°), the instant itself for the renderer to place the Moon and
+    /// the stars from the frame's own eye, and the rest the look's.
+    pub fn at_instant(instant: f64, look: &Look) -> Self {
+        let mut light = Self::of(look);
+        let to_sun = tuile_atmosphere::Sun::at_unix_seconds(instant).direction_ecef;
+        if to_sun.is_finite() {
+            light.illumination.to_sun_ecef = to_sun;
+        }
+        light.with_instant(instant)
     }
 
     /// With the frame's instant stated, Unix seconds UTC.

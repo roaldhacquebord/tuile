@@ -28,6 +28,9 @@ pub(crate) enum ToWorker {
         opening: usize,
         profile: ProfileChoice,
         device_memory: Option<f64>,
+        /// The ground's graphics memory, when the page states it.
+        #[serde(default)]
+        gpu_memory_mib: Option<u32>,
         /// The most decode workers to start: see `tuile_web::schedule::pool_size`.
         #[serde(default)]
         decode_workers: Option<u32>,
@@ -75,8 +78,12 @@ pub(crate) enum ToWorker {
     Pause { paused: bool },
     /// Open the host's 3D Tiles tileset of this asset number: a source of the
     /// session's scene, its tiles on the session's one stream, refined to
-    /// the error its `detail` divides (`crate::surface::options`).
-    OpenTileset { asset: i64, detail: f64 },
+    /// the error its `detail` divides, standing for the ground under it or
+    /// on it (`crate::surface::options`).
+    OpenTileset {
+        asset: i64,
+        fit: crate::scene::TilesetFit,
+    },
     /// Take it out of the scene.
     CloseTileset { asset: i64 },
 }
@@ -153,7 +160,7 @@ pub(crate) struct Glance {
     pub evictions_total: [[u64; EVICTED]; CLASSES],
     pub uploads_total: [u64; CLASSES],
     pub cancels_total: [u64; 3],
-    pub failures_total: [[u64; 2]; CLASSES],
+    pub failures_total: [[u64; tuile_core::budget::Failure::COUNT]; CLASSES],
     pub drawn_tiles: [u32; 3],
     pub lost_tiles: u32,
     pub bare_items: u32,

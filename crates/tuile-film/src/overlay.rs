@@ -12,6 +12,8 @@ use tuile_pack::BakedView;
 
 use crate::{EyePair, FrameCamera, FrameLight};
 
+pub use tuile_overlay::ground::{GroundedMesh, HeightReference, Placement, Placer};
+pub use tuile_overlay::Picture;
 pub use tuile_overlay::{
     Eye, OverlayBlend, OverlayDepth, OverlayEyes, OverlayMesh, OverlayShadow, MIN_SHADOW_TEXELS,
 };
@@ -40,6 +42,27 @@ pub struct OverlayCamera {
     /// film has shadows and there is ground for them: see
     /// [`OverlayShadow`].
     pub shadow_texel: Option<f32>,
+}
+
+/// The eye `camera` draws from, as an extension is told of it, at the
+/// picture's size: its sides as tangents, read from its projection.
+pub fn extension_view(camera: &FrameCamera, viewport: [u32; 2]) -> tuile_extension::View {
+    let p = camera.projection.as_dmat4();
+    let rows = camera.view.as_dmat4().transpose();
+    let axis = |v: glam::DVec4| v.truncate().normalize_or_zero();
+    let (sx, ox) = (p.x_axis.x, p.z_axis.x);
+    let (sy, oy) = (p.y_axis.y, p.z_axis.y);
+    tuile_extension::View {
+        eye: camera.eye,
+        axes: glam::DMat3::from_cols(axis(rows.x_axis), axis(rows.y_axis), axis(rows.z_axis)),
+        sides: [
+            (ox - 1.0) / sx,
+            (ox + 1.0) / sx,
+            (oy - 1.0) / sy,
+            (oy + 1.0) / sy,
+        ],
+        viewport,
+    }
 }
 
 impl OverlayCamera {
@@ -76,6 +99,18 @@ pub trait Overlays {
     /// comes in empty.
     fn frame(&mut self, frame: u32, camera: &OverlayCamera, out: &mut Vec<OverlayMesh>);
 
+    /// The shapes that stand on the ground, by layer, asked once a frame
+    /// after [`Self::frame`]: a layer set stays until it is set again or
+    /// cleared, as the interactive viewer's grounded layers do. The film
+    /// places them on the ground the frame draws — its stitched tiles — by
+    /// the same code the viewer places them with
+    /// ([`tuile_overlay::ground::Placer`]), and draws them with the frame's
+    /// other overlays. A frame on which one cannot stand on the ground as
+    /// it is drawn fails: a film is exact. The default sets nothing.
+    fn grounded(&mut self, frame: u32, layers: &mut tuile_overlay::ground::Placer) {
+        let _ = (frame, layers);
+    }
+
     /// The light `frame` is lit by, asked once a frame before anything of
     /// it is drawn — before its overlays, and before the sun's map is
     /// fitted, so that the shadows fall from this sun — and shared by both
@@ -91,6 +126,35 @@ pub trait Overlays {
     /// frame's over the film's rate — so that two chunks rendered apart
     /// meet without a seam. `None`, the default: the imagery as it is.
     fn sea(&mut self, frame: u32) -> Option<tuile_sea::SeaField> {
+        let _ = frame;
+        None
+    }
+
+    /// The host's passes over the picture ([`tuile_extension`]), asked once
+    /// before the first frame is drawn: each a pass of its own extensions,
+    /// run by the film over every frame after its supersamples are averaged
+    /// and before its exposure, the distance to what the frame drew handed
+    /// to it. A use the film cannot run fails the render, naming it, before
+    /// any frame. `None`, the default: none.
+    fn picture_passes(&mut self) -> Option<tuile_extension::Registry> {
+        None
+    }
+
+    /// What the passes are told of time at `frame`, asked once a frame
+    /// before it is drawn. The default: the frame's number, and nothing of
+    /// the scene's instant.
+    fn pass_clock(&mut self, frame: u32) -> tuile_extension::Clock {
+        tuile_extension::Clock {
+            frame,
+            ..tuile_extension::Clock::default()
+        }
+    }
+
+    /// Why `frame` cannot be drawn as its overlays were asked for, asked
+    /// once a frame after [`Self::grounded`]: a host's extension that was
+    /// not ready for it, say. `Some` fails the frame with it: a film is
+    /// exact. `None`, the default: nothing.
+    fn refused(&mut self, frame: u32) -> Option<String> {
         let _ = frame;
         None
     }
@@ -112,6 +176,13 @@ mod tests {
             indices: vec![0, 1, 2],
             ..OverlayMesh::default()
         }
+    }
+
+    #[test]
+    fn a_host_that_says_nothing_of_the_ground_stands_nothing_on_it() {
+        let mut layers = Placer::default();
+        ().grounded(7, &mut layers);
+        assert!(layers.is_empty());
     }
 
     #[test]

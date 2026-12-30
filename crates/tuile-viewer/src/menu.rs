@@ -29,8 +29,12 @@
 //! The menu itself is built with `muda`, the menu crate already in this
 //! workspace's lock file, on macOS with the `application` feature. A page
 //! builds the same table into menus that open from a button over the view
-//! (`crate::web::menu`). Elsewhere there is no menu and the keys are all
-//! there is, exactly as before.
+//! (`crate::web::menu`); a phone, the same way, into the system's own menus
+//! (`handheld`), and a terminal into a panel of text (`tuile-terminal`).
+//! Elsewhere there is no menu and
+//! the keys are all there is.
+//!
+//! An entry added to [`layout`] is thereby on every viewer that has a menu.
 
 use crate::embed::{ImageryChoice, TilesetChoice};
 use crate::snapshot::Snapshot;
@@ -38,8 +42,8 @@ use crate::steer::Command;
 
 /// The diagnostic views, in the order `D` cycles them, as a menu names them.
 /// The same order as `app::DIAGNOSTICS`; a test holds the two together.
-pub(crate) const DIAGNOSTICS: [&str; 8] = [
-    "Normal", "Unlit", "Coverage", "Geometry", "Levels", "Lag", "Cap", "Sea",
+pub(crate) const DIAGNOSTICS: [&str; 9] = [
+    "Normal", "Unlit", "Coverage", "Geometry", "Levels", "Lag", "Cap", "Sea", "Shadows",
 ];
 
 /// What a key or a menu item asks for, before it is a command: relative
@@ -47,7 +51,8 @@ pub(crate) const DIAGNOSTICS: [&str; 8] = [
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(
     not(any(
-        all(target_os = "macos", feature = "application"),
+        all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+        target_os = "android",
         target_arch = "wasm32"
     )),
     allow(dead_code)
@@ -97,6 +102,9 @@ pub(crate) enum Ask {
     /// The ground lit by the sun and seen through the air, or drawn as
     /// sampled (`crate::lighting`).
     ToggleLighting,
+    /// The procedural sea drawn where the terrain says water, or the
+    /// imagery there as it is (`crate::sea`).
+    ToggleSea,
 }
 
 /// The rates the clock steps through, scene seconds a second: backwards an
@@ -153,6 +161,8 @@ pub(crate) struct State {
     pub compressed: bool,
     /// The ground lit (`crate::lighting`): off by default.
     pub lit: bool,
+    /// The procedural sea (`crate::sea`): off by default.
+    pub sea: crate::sea::Sea,
 }
 
 impl State {
@@ -177,6 +187,7 @@ impl State {
             budget_window_reservoir: snapshot.budget_window_reservoir,
             compressed: snapshot.compression != tuile_wgpu::ImageryCompression::Off,
             lit: snapshot.lighting.is_on(),
+            sea: snapshot.sea,
         }
     }
 
@@ -188,7 +199,10 @@ impl State {
     /// What the check marks show: the state without its clock, which moves
     /// every frame and marks nothing.
     #[cfg_attr(
-        not(all(target_os = "macos", feature = "application")),
+        not(any(
+            all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+            target_os = "android"
+        )),
         allow(dead_code)
     )]
     pub(crate) fn marked(self) -> Self {
@@ -238,6 +252,7 @@ impl Ask {
             } else {
                 tuile_wgpu::ImageryCompression::Auto
             }),
+            Self::ToggleSea => Command::Sea(now.sea.turned(!now.sea.is_on())),
             Self::ToggleLighting => Command::Lighting(if now.lit {
                 crate::lighting::Lighting::Off
             } else {
@@ -282,7 +297,8 @@ impl Ask {
     /// an item that is an action and not a state.
     #[cfg_attr(
         not(any(
-            all(target_os = "macos", feature = "application"),
+            all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+            target_os = "android",
             target_arch = "wasm32"
         )),
         allow(dead_code)
@@ -307,6 +323,7 @@ impl Ask {
             Self::ToggleProfiling => Some(now.profiling),
             Self::ToggleCompression => Some(now.compressed),
             Self::ToggleLighting => Some(now.lit),
+            Self::ToggleSea => Some(now.sea.is_on()),
             Self::Do(_)
             | Self::NextDiagnostic
             | Self::NextImagery
@@ -361,7 +378,8 @@ pub(crate) fn key(c: char) -> Option<Ask> {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(
     not(any(
-        all(target_os = "macos", feature = "application"),
+        all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+        target_os = "android",
         target_arch = "wasm32"
     )),
     allow(dead_code)
@@ -388,7 +406,8 @@ pub(crate) enum Entry {
 /// the platform's menu is built.
 #[cfg_attr(
     not(any(
-        all(target_os = "macos", feature = "application"),
+        all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+        target_os = "android",
         target_arch = "wasm32"
     )),
     allow(dead_code)
@@ -406,6 +425,8 @@ pub(crate) fn layout(
         // The ground lit by the sun and seen through the air: off by
         // default, most of the GPU's work at rest (`crate::lighting`).
         item("Lighting", Ask::ToggleLighting),
+        // Waves where the terrain's mask says water: off by default.
+        item("Procedural Sea", Ask::ToggleSea),
         Entry::Separator,
         item("Wireframe", Ask::ToggleWireframe),
         item("Freeze Selection", Ask::ToggleFreeze),
@@ -430,17 +451,17 @@ pub(crate) fn layout(
         item("Go to Copied Link", Ask::Do(Command::PasteLink)),
     ];
 
-    let mut imagery: Vec<Entry> = layers
-        .iter()
-        .enumerate()
+    let mut imagery: Vec<Entry> = crate::embed::menu_order(layers)
+        .into_iter()
+        .map(|index| (index, &layers[index]))
         .map(|(index, layer)| match &layer.note {
             None => Entry::Item {
-                title: layer.name.clone(),
+                title: layer.listed_title(),
                 ask: Box::new(Ask::Imagery(index)),
                 key: None,
             },
             Some(note) => Entry::Note {
-                title: format!("{} — {note}", layer.name),
+                title: format!("{} — {note}", layer.listed_title()),
             },
         })
         .collect();
@@ -531,12 +552,29 @@ pub(crate) fn layout(
     sections
 }
 
+/// The titles of the entries one can choose, by section.
+#[cfg(feature = "offscreen")]
+pub(crate) fn titles(
+    layers: &[ImageryChoice],
+    tilesets: &[TilesetChoice],
+) -> Vec<(&'static str, Vec<String>)> {
+    let title = |entry| match entry {
+        Entry::Item { title, .. } => Some(title),
+        Entry::Separator | Entry::Note { .. } => None,
+    };
+    layout(layers, tilesets)
+        .into_iter()
+        .map(|(section, entries)| (section, entries.into_iter().filter_map(title).collect()))
+        .collect()
+}
+
 /// The switches of what is sent to a collector: each only when the
 /// configuration names somewhere to send it — a menu offers nothing that
 /// would do nothing.
 #[cfg_attr(
     not(any(
-        all(target_os = "macos", feature = "application"),
+        all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+        target_os = "android",
         target_arch = "wasm32"
     )),
     allow(dead_code)
@@ -782,8 +820,27 @@ mod platform {
     pub(crate) use crate::web::menu::Installed;
 }
 
+/// A phone: the system's menus, from a button over the view. A terminal:
+/// the same, as text.
+#[cfg(any(
+    all(target_os = "ios", feature = "application"),
+    target_os = "android",
+    feature = "offscreen",
+    test
+))]
+pub(crate) mod handheld;
+
+#[cfg(all(target_os = "ios", feature = "application"))]
+#[path = "menu/ios.rs"]
+mod platform;
+
+#[cfg(target_os = "android")]
+#[path = "menu/android.rs"]
+mod platform;
+
 #[cfg(not(any(
-    all(target_os = "macos", feature = "application"),
+    all(any(target_os = "macos", target_os = "ios"), feature = "application"),
+    target_os = "android",
     target_arch = "wasm32"
 )))]
 mod platform {
@@ -833,6 +890,7 @@ impl Default for State {
             budget_window_reservoir: false,
             compressed: false,
             lit: false,
+            sea: crate::sea::Sea::default(),
         }
     }
 }
@@ -882,6 +940,45 @@ mod tests {
             Entry::Separator | Entry::Note { .. } => None,
         })
         .collect()
+    }
+
+    /// **Layers are listed by provider, then by what they show, then by
+    /// name**, alphabetically in any case, each still asking for its own
+    /// layer; a layer that names no provider is ordered by its attribution.
+    #[test]
+    fn layers_are_listed_by_provider_then_type_then_name() {
+        let mut road = ImageryChoice::new("road", "Road", 4, "").by("Microsoft Bing");
+        road.depicts = Some("road map".into());
+        let mut aerial = ImageryChoice::new("aerial", "Aerial", 2, "").by("Microsoft Bing");
+        aerial.depicts = Some("aerial photograph".into());
+        let mut labelled =
+            ImageryChoice::new("labels", "Aerial with labels", 3, "").by("microsoft bing");
+        labelled.depicts = Some("aerial photograph".into());
+        let mut plan = ImageryChoice::new("plan", "Plan", 7, "© IGN");
+        plan.depicts = Some("road map".into());
+        let mut ortho = ImageryChoice::new("ortho", "Ortho", 8, "").by("IGN");
+        ortho.depicts = Some("aerial photograph".into());
+        let google = ImageryChoice::new("g", "Satellite", 9, "").by("Google");
+        let layers = vec![road, aerial, plan, google, labelled, ortho];
+        let listed: Vec<(String, Ask)> = items(&layers)
+            .into_iter()
+            .filter(|(_, ask, _)| matches!(ask, Ask::Imagery(_)))
+            .map(|(title, ask, _)| (title, ask))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Satellite".to_owned(), Ask::Imagery(3)),
+                ("Ortho · aerial photograph".to_owned(), Ask::Imagery(5)),
+                ("Plan · road map".to_owned(), Ask::Imagery(2)),
+                ("Aerial · aerial photograph".to_owned(), Ask::Imagery(1)),
+                (
+                    "Aerial with labels · aerial photograph".to_owned(),
+                    Ask::Imagery(4)
+                ),
+                ("Road · road map".to_owned(), Ask::Imagery(0)),
+            ]
+        );
     }
 
     /// A layer listed with why it cannot be chosen is a greyed line, with
@@ -998,6 +1095,8 @@ mod tests {
         wanted.push(Command::Compression(tuile_wgpu::ImageryCompression::Auto));
         // The ground lit, from the state it is in: off by default.
         wanted.push(Command::Lighting(crate::lighting::Lighting::On));
+        // The sea, from the state it is in: off by default.
+        wanted.push(Command::Sea(crate::sea::Sea::default().turned(true)));
         for command in wanted {
             assert!(reachable.contains(&command), "{command:?} is on no menu");
         }
@@ -1031,6 +1130,7 @@ mod tests {
             budget_window_reservoir: false,
             compressed: true,
             lit: true,
+            sea: crate::sea::Sea::default().turned(true),
         };
         let marked: Vec<String> = items(&layers)
             .into_iter()
@@ -1041,6 +1141,7 @@ mod tests {
             marked,
             [
                 "Lighting",
+                "Procedural Sea",
                 "Wireframe",
                 "Diagnostic View: Coverage",
                 "Aerial with labels",
@@ -1138,6 +1239,7 @@ mod tests {
             budget_window_reservoir: false,
             compressed: true,
             lit: true,
+            sea: crate::sea::Sea::default().turned(true),
         };
         for (ask, command) in [
             (Ask::ToggleWireframe, Command::Wireframe(true)),
@@ -1164,6 +1266,7 @@ mod tests {
                 Ask::ToggleLighting,
                 Command::Lighting(crate::lighting::Lighting::Off),
             ),
+            (Ask::ToggleSea, Command::Sea(crate::sea::Sea::default())),
         ] {
             assert_eq!(ask.command(&now), command);
             assert_eq!(ask.command(&now), ask.command(&now));

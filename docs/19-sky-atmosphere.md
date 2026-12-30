@@ -298,6 +298,32 @@ développement n'est pas branchée : même courbe, moins de parité.
   du « sunny 16 » (EV100 ≈ 15). Au crépuscule, l'exposition monte mais reste
   plafonnée à +4 EV au-dessus de la valeur de plein jour, pour que la scène
   s'assombrisse visiblement au lieu d'être compensée à fond.
+- **Mesure de l'image** (`MeterSums::log_average`, jumeau
+  `frame_light.wgsl`, le même pour le viewer et le film) : une moyenne
+  logarithmique pondérée de la luminance, `exp(Σ k · ln(ε + L) / Σ k)`, `L` la
+  lumière vue en chaque point, celle de l'air comprise. Le sol pèse par
+  **toute la lumière qu'il reçoit** — soleil, ciel et Lune — vue à travers
+  l'air, `G`, sans ce que cet air ajoute :
+  `k = w · (G + ε) / (max G + ε)`, `w` l'étendue de l'image et `ε` le plancher
+  (`meter_floor`). Le ciel pèse par sa lumière due au soleil, `s`, rapportée à
+  celle du plein jour, `D` : `k = w · (s / (s + D) + ε / (max G + ε))`.
+  Une image en partie de jour est donc exposée pour son jour, une image que
+  rien n'éclaire pour tous ses points à égalité. Entre les deux, le sol que
+  le soleil atteint à peine pèse par la lumière qu'il a, voisine de celle du
+  crépuscule à côté. Pesé par le seul faisceau direct du soleil, ce sol
+  prenait d'un coup toute la mesure : quinze stops entre deux images presque
+  pareilles.
+  C'est une fonction de la vue seule : ni lissage dans le temps, ni état, ni
+  seuil — deux morceaux d'un film rendus séparément se raccordent.
+  Ce que la règle ne fait pas : de très loin (10 000 km), le premier sol
+  crépusculaire paraît sur le limbe et l'exposition change encore de quelque
+  cinq stops pour un centième de la hauteur parcouru ; et après le coucher du
+  soleil, sans jour dans l'image, elle éclaircit plus que la règle qu'elle
+  remplace, de deux stops au plus sous un soleil à −6°.
+  La moyenne logarithmique est la pratique courante ; la pondération par la
+  lumière du sol est un choix d'image de tuile, jugé sur pièces. Nous n'avons
+  trouvé aucun travail publié, ni de posemètre ni d'adaptation de l'œil, qui
+  l'appuie.
 - L'exposition totale est écrite dans le stage (primvar écrite par tuile),
   pour que toute couche superposée par l'hôte puisse la lire et suivre l'heure
   au lieu d'une constante.
@@ -544,8 +570,9 @@ when the file was transcribed.
 | `TUILE_AIR_WHITE_ADAPTATION` | 0.35 | 0 – 1 | how far the white balance goes to the light's white |
 | `TUILE_AIR_METER_REFLECTANCE` | 0.18 | 0.05 – 0.5 | the reflectance the meter takes the scene for |
 | `TUILE_AIR_METER_FLOOR` | 1.0 | 0.001 – 10⁶ | the floor ε of the meter's log-average, in night-floor lights |
+| `TUILE_AIR_SHOWN_FLOOR` | 1/64 | 0.0001 – 1 | the least brightness, on the picture, of night ground beside day ground, against noon's; an engine before it showed 1/16 |
 | `TUILE_AIR_VEIL_BOUND` | 0.0 | 0 – 100 | soft cap of the veil where the ground is seen, in ground-of-0.1 lights; 0: none (the default, fitted) |
-| `TUILE_AIR_VEIL_RELEASE` | 1.0 | 0.01 – 100 | power p of the bound's release, 1 - T^p |
+| `TUILE_AIR_VEIL_RELEASE` | 1.0 | 0 – 100 | power p of the bound's release, 1 - T^p; 0: never let go, the bound over all the ground |
 | `TUILE_AIR_MARCH_STEPS` | 12 | 4 – 64, whole | steps of the eye-to-ground march under 10 km |
 | `TUILE_AIR_MARCH_STEPS_HIGH` | 24 | 4 – 128, whole | the same from over 10 km |
 | `TUILE_AIR_REFLECTANCE` | 6.5 (0.7 stored imagery) | 0.1 – 50 | real reflectance an imagery value of one stands for |
@@ -553,6 +580,7 @@ when the file was transcribed.
 | `TUILE_AIR_VIEWER_MIE_G` | 0.76 | 0 – 0.95 | the viewer's anisotropy |
 | `TUILE_AIR_VIEWER_STRENGTH` | 1.0 | 0 – 4 | the viewer's optical depth scale |
 | `TUILE_LOOK_EXPOSURE_EV` | 1.0 (0.8 stored) | -10 – 10 | the film's exposure before the auto-exposure |
+| `TUILE_LOOK_COMPENSATION_EV` | 0 | -10 – 10 | stops a shot is opened by over the camera's own exposure: the whole picture, photographed ground included |
 | `TUILE_LOOK_CONTRAST` | 1.0 | 0.25 – 4 | power on luminance about middle grey |
 | `TUILE_LOOK_SATURATION` | 1.0 | 0 – 4 | saturation, last |
 | `TUILE_LOOK_SUN_LIGHT` | 2.5,2.45,2.3 | 0 – 100 each | the calibration sun (linear RGB) |
