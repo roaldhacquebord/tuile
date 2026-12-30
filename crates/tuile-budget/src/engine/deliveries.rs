@@ -255,8 +255,14 @@ impl Budget {
             }
         }
         if !eff.batch {
-            let shrinking = matches!(r, ResourceId::Mesh(t) if coarsening.contains_key(&t));
             let urgent = matches!(w.urgency, Urgency::Floor | Urgency::Hole | Urgency::Drape);
+            // The mesh, and what it is drawn only with: a drape held back
+            // would wait for room its finer tiles keep until it is drawn.
+            let shrinking = match r {
+                ResourceId::Mesh(t) => coarsening.contains_key(&t),
+                ResourceId::Drape { tile, .. } => urgent && coarsening.contains_key(&tile),
+                ResourceId::Sea { .. } => false,
+            };
             let preload = is_preload(w.urgency, r);
             if preload && self.preload_waits(eff, class, c.cost, *flags) {
                 return Tried::Lane;
@@ -434,9 +440,9 @@ impl Budget {
     }
 
     /// The bytes `class` may hold once a delivery has landed: up to its
-    /// hard limit for the mesh of a tile the view coarsens to
-    /// (`shrinking`); less the hard reserve for what the view waits on
-    /// (`urgent`); the envelope's line for a `preload` (`is_preload`) —
+    /// hard limit for the mesh of a tile the view coarsens to and the
+    /// drapes it waits for (`shrinking`); less the hard reserve for what
+    /// else the view waits on (`urgent`); the envelope's line for a `preload` (`is_preload`) —
     /// under the target less the present need's reserve (E1, E3); the
     /// target for the rest: the chain of ancestors' meshes is what is
     /// drawn's fallback (coverage) and takes the room the present need
