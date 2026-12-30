@@ -7,7 +7,7 @@
 //! [`open`] reads a document in either notation (`tuile_scene`), compiles
 //! it and says what it asks of the viewer in the viewer's own terms: where
 //! the eye starts ([`Eye`]), the clock ([`ClockSettings`]), the air and the
-//! look ([`AtmosphereParams`], [`LookTuning`]), the relief ([`GroundFrom`]),
+//! look ([`Air`]), the relief ([`GroundFrom`]),
 //! the imagery ([`Imagery`]) and the 3D Tiles ([`Tileset`]). Each is then
 //! handed to what the viewer already has for it — the start view, the
 //! clock's settings, the air's tuning, the configuration's sources, the
@@ -19,11 +19,15 @@
 //! says. What it leaves out stays the viewer's: the person's choices, the
 //! flags, the host's sources.
 
-use tuile_atmosphere::{AtmosphereParams, ClockSettings, LookTuning};
-use tuile_scene::compile::{Composition, ResolvedAtmosphere, ResolvedExposure, ResolvedSun};
-use tuile_scene::sky::Ephemeris;
-use tuile_scene::{At, Document, Layer, Provider, ResolvedScene, Scheme, Switch};
+use tuile_atmosphere::ClockSettings;
+use tuile_core::raster::Pictures;
+use tuile_scene::host::{self, refuse};
+use tuile_scene::{
+    At, Degrees, Document, Expr, Heading, Layer, Provider, ResolvedPace, ResolvedScene, Scheme,
+    Signals, Track,
+};
 
+pub use tuile_scene::host::{Air, LookStated, Refusal};
 pub use tuile_scene::Notation;
 
 /// What a scene asks of the viewer.
@@ -36,53 +40,40 @@ pub struct Opened {
     pub view: Option<Eye>,
     /// The scene's clock; `None` when the document says nothing of time.
     pub clock: Option<ClockSettings>,
-    /// The medium of the air; `None` when the document states no
-    /// atmosphere, which leaves the viewer's own.
-    pub air: Option<AtmosphereParams>,
-    /// The look's values the document states; the rest unset.
-    pub look: LookTuning,
-    /// Which of the look's values the document states: an exposure stated
-    /// `auto` is the engine's own, whatever the viewer was tuned with.
-    pub look_stated: LookStated,
-    /// Whether the document states an atmosphere or a look: the ground is
-    /// then drawn lit, the air over it, as the scene asks.
-    pub lit: bool,
+    /// The air and the look the document states, over the viewer's
+    /// ([`tuile_scene::host::Air::tune`]).
+    pub air: Air,
     /// The relief; `None` is the viewer's own.
     pub ground: Option<GroundFrom>,
     /// The imagery layer; `None` is the viewer's own.
     pub imagery: Option<Imagery>,
     /// The 3D Tiles over the globe, in the document's order.
     pub tilesets: Vec<Tileset>,
+    /// The scene played, when its camera moves, its clock is keyed or it
+    /// draws a trail or a name:
+    /// what each frame shows, on the shown clock ([`Played`]). `None`: a
+    /// start view, and the viewer's clock.
+    pub played: Option<Played>,
 }
 
-/// Which of the look's values a document states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LookStated {
-    pub exposure_ev: bool,
-    pub contrast: bool,
-    pub saturation: bool,
-}
-
-impl Opened {
-    /// The viewer's air, tuned as the scene says: its medium in place of
-    /// the viewer's, and each value of the look it states. What the scene
-    /// leaves out stays as the viewer was tuned (its defaults, or the
-    /// `TUILE_AIR_*` values of a desktop's environment).
-    pub fn tune(&self, air: &mut tuile_atmosphere::AirTuning) {
-        if let Some(params) = self.air {
-            air.params = params;
-        }
-        let stated = self.look_stated;
-        if stated.exposure_ev {
-            air.look.exposure_ev = self.look.exposure_ev;
-        }
-        if stated.contrast {
-            air.look.contrast = self.look.contrast;
-        }
-        if stated.saturation {
-            air.look.saturation = self.look.saturation;
-        }
-    }
+/// A scene the viewer plays: each frame drawn at its own second of picture
+/// ([`ResolvedScene::view_at`] and [`ResolvedScene::clocks`] on the shown
+/// clock), played, paused and moved along by whoever drives the viewer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Played {
+    /// The compiled scene.
+    pub scene: std::sync::Arc<ResolvedScene>,
+    /// Its length in shown seconds, when its camera states one: where it
+    /// stops.
+    pub length_s: Option<f64>,
+    /// Whether its camera moves: the eye is the scene's on every frame
+    /// played. A still camera with a keyed clock leaves the eye to the
+    /// person after the start.
+    pub drives_the_eye: bool,
+    /// Whether the document states its time: the instant is then the
+    /// scene's on every frame played. One that states none leaves the
+    /// viewer's clock as the person has it.
+    pub sets_the_instant: bool,
 }
 
 /// The eye, in the units the viewer's start view takes: degrees and metres
@@ -115,6 +106,8 @@ pub enum GroundFrom {
     Url(url::Url),
     /// An asset of the host's asset service.
     Asset(Asset),
+    /// An entry of the catalogue, by its id: the relief its reader names.
+    Catalogue { id: String, path: String },
 }
 
 /// The imagery layer.
@@ -124,6 +117,9 @@ pub struct Imagery {
     pub name: String,
     /// Whose pictures, when the document says.
     pub attribution: Option<String>,
+    /// What its pictures are, when the document says; a layer of the
+    /// host's list is otherwise what the host says it is.
+    pub pictures: Option<Pictures>,
     pub from: ImageryFrom,
 }
 
@@ -152,139 +148,257 @@ pub struct Tileset {
     pub from: Asset,
     /// Whether it is drawn at the start; the viewer's switch holds it.
     pub visible: bool,
+    /// How it joins the scene: how finely it is refined, and what it does
+    /// to the ground under it.
+    pub fit: TilesetFit,
+}
+
+/// How a tileset joins the viewer's scene, as a document says or by
+/// default (`crate::surface::options`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
+pub struct TilesetFit {
     /// How finely it is refined: the screen-space error it is refined to is
     /// the viewer's divided by this. 1 when the document says nothing.
     pub detail: f64,
+    /// Whether its content stands for the ground under it, which is then
+    /// refined coarser (`tuile_core::SourceOptions::covers_ground`): a
+    /// document's `ground: replaced`, the default, or not, `ground: kept`,
+    /// for content that stands on the ground.
+    pub covers_ground: bool,
 }
 
-/// A scene the viewer does not open, and why: the node, as a JSON Pointer
-/// into the document (empty for the whole of it), and the sentence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal {
-    pub path: String,
-    pub why: String,
-}
-
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.path.is_empty() {
-            write!(f, "the scene: {}", self.why)
-        } else {
-            write!(f, "the scene's {}: {}", self.path, self.why)
+impl Default for TilesetFit {
+    /// Refined at the viewer's error, standing for the ground under it.
+    fn default() -> Self {
+        Self {
+            detail: 1.0,
+            covers_ground: true,
         }
-    }
-}
-
-impl std::error::Error for Refusal {}
-
-fn refuse<T>(path: impl Into<String>, why: impl Into<String>) -> Result<T, Refusal> {
-    Err(Refusal {
-        path: path.into(),
-        why: why.into(),
-    })
-}
-
-/// The notation a file's name says: `.json`, or `.yaml` and `.yml`.
-pub fn notation_of(path: &std::path::Path) -> Option<Notation> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "json" => Some(Notation::Json),
-        "yaml" | "yml" => Some(Notation::Yaml),
-        _ => None,
     }
 }
 
 /// Reads `text` in `notation` and says what it asks of the viewer, or the
 /// first thing it says that the viewer refuses.
 pub fn open(text: &str, notation: Notation) -> Result<Opened, Refusal> {
-    let document = match notation {
+    open_with(text, notation, &Signals::default())
+}
+
+/// [`open`], its camera's module, when it is one, made ready by what the
+/// host offers (`signals`): see [`opened_with`].
+pub fn open_with(text: &str, notation: Notation, signals: &Signals) -> Result<Opened, Refusal> {
+    opened_with(&read(text, notation)?, signals)
+}
+
+/// The document `text` is in `notation`, or where it is not one.
+pub fn read(text: &str, notation: Notation) -> Result<Document, Refusal> {
+    match notation {
         Notation::Json => tuile_scene::from_json(text),
         Notation::Yaml => tuile_scene::from_yaml(text),
     }
     .map_err(|e| Refusal {
         path: e.path.pointer(),
         why: e.kind.to_string(),
-    })?;
-    opened(&document)
-}
-
-/// What `document` asks of the viewer: see [`open`].
-pub fn opened(document: &Document) -> Result<Opened, Refusal> {
-    let scene = document.compile();
-    sky(&scene)?;
-    let (air, look, look_stated) = air_and_look(document, &scene)?;
-    Ok(Opened {
-        digest: document.digest().to_string(),
-        view: view(&scene)?,
-        clock: document.time.as_ref().map(|_| ClockSettings {
-            start: match &scene.at {
-                At::Now => tuile_atmosphere::Start::Now,
-                At::Instant { unix_seconds, .. } => tuile_atmosphere::Start::At(*unix_seconds),
-            },
-            offset: 0.0,
-            rate: scene.pace,
-        }),
-        air,
-        look,
-        look_stated,
-        lit: document.atmosphere.is_some() || document.look.is_some(),
-        ground: ground(document)?,
-        imagery: imagery(document)?,
-        tilesets: tilesets(document)?,
     })
 }
 
-/// The sky this viewer draws: the Sun, the Moon and the stars where the
-/// date puts them, nothing else.
-fn sky(scene: &ResolvedScene) -> Result<(), Refusal> {
-    let sky = &scene.sky;
-    if sky.backdrop.is_some() {
-        return refuse(
-            "/sky/backdrop",
-            "a backdrop: this viewer runs no module and draws its own stars",
-        );
-    }
-    if !sky.bodies.is_empty() {
-        return refuse(
-            "/sky/bodies",
-            "a body of the author's: this viewer draws only the Sun and the Moon",
-        );
-    }
-    match sky.sun {
-        ResolvedSun::Real => {}
-        ResolvedSun::Off => {
+/// The layers this viewer does not draw yet: a host's extension.
+fn extensions(document: &Document) -> Result<(), Refusal> {
+    for (i, layer) in document.layers.iter().flatten().enumerate() {
+        if layer.kind == tuile_scene::LayerKind::Extension {
             return refuse(
-                "/sky/sun",
-                "the Sun switched off: this viewer places the Sun from the date",
-            )
+                format!("/layers/{i}"),
+                "a host's extension: this viewer does not play a scene's extension layers yet",
+            );
         }
-        ResolvedSun::Fixed(_) => {
-            return refuse(
-                "/sky/sun",
-                "a Sun set by hand: this viewer places the Sun from the date",
-            )
-        }
-    }
-    if sky.moon == Ephemeris::Off {
-        return refuse(
-            "/sky/moon",
-            "the Moon switched off: this viewer draws the Moon from the date",
-        );
-    }
-    if sky.stars == Switch::Off {
-        return refuse(
-            "/sky/stars",
-            "the stars switched off: this viewer always draws them",
-        );
     }
     Ok(())
 }
 
-/// The eye of the camera's first pose, held to the start view's bounds.
+/// The pictures a second a played camera module is asked on the grid of
+/// ([`tuile_scene::SignalInit::frame_rate`]): a window's usual refresh.
+/// Between them the module gives what it chooses.
+pub const MODULE_PICTURES_A_SECOND: f64 = 60.0;
+
+/// What `document` asks of the viewer: see [`open`]. A host that offers no
+/// camera module.
+pub fn opened(document: &Document) -> Result<Opened, Refusal> {
+    opened_with(document, &Signals::default())
+}
+
+/// What `document` asks of the viewer, its camera's module, when it is
+/// one, made ready by what the host offers (`signals`): one it does not
+/// offer, or that refuses the scene, is refused at the camera's `use`.
+pub fn opened_with(document: &Document, signals: &Signals) -> Result<Opened, Refusal> {
+    let scene = document
+        .compile()
+        .with_signals(signals, MODULE_PICTURES_A_SECOND)
+        .or_else(|why| refuse("/camera/use", why.to_string()))?;
+    host::sky(&scene)?;
+    let moving = moves(&scene)?;
+    let keyed = matches!(scene.pace, ResolvedPace::Clock(_));
+    extensions(document)?;
+    // A trail and a name change with the shown second: played, on a still
+    // camera too.
+    let marked = !scene.trails.is_empty() || !scene.texts.is_empty();
+    let view = if moving {
+        start_of(&scene)?
+    } else {
+        view(&scene)?
+    };
+    let played = (moving || keyed || marked).then(|| Played {
+        length_s: scene.length_s(),
+        drives_the_eye: moving,
+        sets_the_instant: document.time.is_some(),
+        scene: std::sync::Arc::new(scene.clone()),
+    });
+    Ok(Opened {
+        digest: document.digest().to_string(),
+        view,
+        clock: clock(document, &scene)?,
+        air: host::air(document, &scene)?,
+        ground: ground(document)?,
+        imagery: imagery(document)?,
+        tilesets: tilesets(document)?,
+        played,
+    })
+}
+
+/// Whether the scene's camera moves: it follows a subject, has several
+/// spans, or its pose changes with time. What a playing camera states that
+/// this viewer cannot honour yet is refused at its node.
+fn moves(scene: &ResolvedScene) -> Result<bool, Refusal> {
+    if scene.signal.is_some() {
+        // An author's module: its eye on every frame, as it gives it.
+        return Ok(true);
+    }
+    let Some(camera) = &scene.camera else {
+        return Ok(false);
+    };
+    let posed = camera.pose.as_ref().is_some_and(|pose| {
+        !matches!(&pose.eye, Track::Expr(Expr::Constant(_)))
+            || !matches!(&pose.heading_deg, Heading::Expr(Expr::Constant(_)))
+            || !matches!(&pose.pitch_deg, Expr::Constant(_))
+    });
+    let moving = camera.follow.is_some() || camera.then.is_some() || posed;
+    if moving && camera.clear.is_some() {
+        return refuse(
+            "/camera/clear",
+            "a camera held over the ground: this viewer reads no heights for it yet",
+        );
+    }
+    Ok(moving)
+}
+
+/// The eye a moving camera starts from: its view at the first picture,
+/// held to the start view's bounds.
+fn start_of(scene: &ResolvedScene) -> Result<Option<Eye>, Refusal> {
+    let Ok(Some(view)) = scene.view_at(0.0) else {
+        return Ok(None);
+    };
+    let (low, high) = crate::start::bounds(crate::start::Bounded::Altitude);
+    let altitude = view.eye.height_m.clamp(low, high);
+    let (low, high) = crate::start::bounds(crate::start::Bounded::Pitch);
+    Ok(Some(Eye {
+        lon: view.eye.lon,
+        lat: view.eye.lat,
+        altitude,
+        heading: view.heading_deg,
+        pitch: view.pitch_deg.clamp(low, high),
+    }))
+}
+
+/// The scene's clock, at the one rate this viewer's clock runs.
+fn clock(document: &Document, scene: &ResolvedScene) -> Result<Option<ClockSettings>, Refusal> {
+    if document.time.is_none() {
+        return Ok(None);
+    }
+    let rate = match scene.pace {
+        ResolvedPace::Rate(rate) => rate,
+        // Keyed: the scene's own instant is set on every frame played
+        // ([`Played`]); the clock starts where the keys start, in real time.
+        ResolvedPace::Clock(_) => 1.0,
+        // The module's: its instant is set on every frame played, as the
+        // keyed clock's is.
+        ResolvedPace::Signal => 1.0,
+    };
+    Ok(Some(ClockSettings {
+        start: match &scene.at {
+            At::Now => tuile_atmosphere::Start::Now,
+            At::Instant { unix_seconds, .. } => {
+                tuile_atmosphere::Start::At(*unix_seconds + scene.scene_s(0.0))
+            }
+        },
+        offset: 0.0,
+        rate,
+    }))
+}
+
+/// A value of the camera that does not move, or the refusal at its node.
+fn still<V: Copy>(expr: &Expr<V>, at: &str) -> Result<V, Refusal> {
+    match expr {
+        Expr::Constant(value) => Ok(*value),
+        _ => refuse(at, "a camera that moves: this viewer takes one start view"),
+    }
+}
+
+/// The eye of the camera's pose, held to the start view's bounds.
 fn view(scene: &ResolvedScene) -> Result<Option<Eye>, Refusal> {
-    let Some(pose) = scene.view else {
+    let Some(camera) = &scene.camera else {
+        return Ok(None);
+    };
+    if camera.follow.is_some() {
+        return refuse(
+            "/camera/follow",
+            "a camera that follows a subject: this viewer takes one start view",
+        );
+    }
+    if camera.then.is_some() {
+        return refuse(
+            "/camera/then",
+            "a camera of several spans: this viewer takes one start view",
+        );
+    }
+    if camera.field_deg.is_some() {
+        return refuse(
+            "/camera/field_deg",
+            "a field of view: this viewer keeps its own",
+        );
+    }
+    let Some(pose) = &camera.pose else {
         return Ok(None);
     };
     let at = "/camera/pose";
+    let eye = match &pose.eye {
+        Track::Expr(eye) => still(eye, &format!("{at}/eye"))?,
+        _ => {
+            return refuse(
+                format!("{at}/eye"),
+                "a camera that moves: this viewer takes one start view",
+            )
+        }
+    };
+    let Degrees(heading_deg) = match &pose.heading_deg {
+        Heading::Expr(heading) => still(heading, &format!("{at}/heading_deg"))?,
+        _ => {
+            return refuse(
+                format!("{at}/heading_deg"),
+                "a camera that turns: this viewer takes one start view",
+            )
+        }
+    };
+    let pitch_deg = still(&pose.pitch_deg, &format!("{at}/pitch_deg"))?;
+    let pose = tuile_scene::View {
+        eye,
+        heading_deg,
+        pitch_deg,
+        field_deg: None,
+        exact: None,
+    };
     let (low, high) = crate::start::bounds(crate::start::Bounded::Altitude);
     if !(low..=high).contains(&pose.eye.height_m) {
         return refuse(
@@ -312,76 +426,6 @@ fn view(scene: &ResolvedScene) -> Result<Option<Eye>, Refusal> {
         heading: pose.heading_deg,
         pitch: pose.pitch_deg,
     }))
-}
-
-/// The air and the look, at the scene's first instant — refused when they
-/// change with time, which this viewer's air does not follow yet — and
-/// everything the engine does not take, refused by its node.
-fn air_and_look(
-    document: &Document,
-    scene: &ResolvedScene,
-) -> Result<(Option<AtmosphereParams>, LookTuning, LookStated), Refusal> {
-    if let ResolvedAtmosphere::Air(air) = &scene.atmosphere {
-        if let Composition::Shipped(medium) = &air.composition {
-            let varies = medium.aerosol_turbidity.depends_on_time()
-                || air.thickness_m.depends_on_time()
-                || air.ground_albedo.depends_on_time();
-            if varies && document.atmosphere.is_some() {
-                return refuse(
-                    "/atmosphere",
-                    "an atmosphere that changes with time: this viewer draws the air of the scene's first instant only",
-                );
-            }
-        }
-    } else {
-        return refuse(
-            "/atmosphere",
-            "a scene without air: this viewer draws the air whenever it lights the ground",
-        );
-    }
-    let engine = tuile_scene::engine::air_at(scene, 0.0, 0.0);
-    if let Some(first) = engine.not_taken.first() {
-        return refuse(first.path.pointer(), first.why);
-    }
-    let mut look = LookTuning::default();
-    let mut said = LookStated::default();
-    if let Some(stated) = &document.look {
-        if scene.look.white_balance != [1.0; 3] {
-            return refuse(
-                "/look/white_balance",
-                "a white balance other than daylight: this viewer's look has none to set",
-            );
-        }
-        let constant = |varies: bool, key: &str| {
-            if varies {
-                refuse(
-                    format!("/look/{key}"),
-                    "a look that changes with time: this viewer grades with the scene's first values only",
-                )
-            } else {
-                Ok(())
-            }
-        };
-        if stated.exposure_ev.is_some() {
-            if let ResolvedExposure::Stops(stops) = &scene.look.exposure {
-                constant(stops.depends_on_time(), "exposure_ev")?;
-            }
-            look.exposure_ev = engine.look.exposure_ev;
-            said.exposure_ev = true;
-        }
-        if stated.contrast.is_some() {
-            constant(scene.look.contrast.depends_on_time(), "contrast")?;
-            look.contrast = engine.look.contrast;
-            said.contrast = true;
-        }
-        if stated.saturation.is_some() {
-            constant(scene.look.saturation.depends_on_time(), "saturation")?;
-            look.saturation = engine.look.saturation;
-            said.saturation = true;
-        }
-    }
-    let air = document.atmosphere.as_ref().and(engine.params);
-    Ok((air, look, said))
 }
 
 /// An asset of a service, as the viewer numbers its host's assets.
@@ -426,15 +470,14 @@ fn ground(document: &Document) -> Result<Option<GroundFrom>, Refusal> {
             service,
             format!("{from}/asset-service"),
         )))),
-        Provider::Catalogue(_) => refuse(
-            format!("{from}/catalogue"),
-            "a relief from the catalogue: this viewer has its host's relief, or one by `url` or `asset-service`",
-        ),
+        Provider::Catalogue(id) => Ok(Some(GroundFrom::Catalogue {
+            id: id.clone(),
+            path: format!("{from}/catalogue"),
+        })),
         // The document refuses a relief from a template.
-        Provider::Tiles(_) => refuse(
-            format!("{from}/tiles"),
-            "a relief from a template of tiles",
-        ),
+        // The document refuses a relief from a definition.
+        Provider::Ref(_) => refuse("/ground/from/ref", "a relief from a definition"),
+        Provider::Tiles(_) => refuse(format!("{from}/tiles"), "a relief from a template of tiles"),
     }
 }
 
@@ -453,19 +496,25 @@ fn placed(
 }
 
 fn imagery(document: &Document) -> Result<Option<Imagery>, Refusal> {
-    let mut layers = placed(document, tuile_scene::LayerKind::Imagery);
+    // A layer that is not drawn is no layer here.
+    let mut layers =
+        placed(document, tuile_scene::LayerKind::Imagery).filter(|(_, layer)| layer.drawn());
     let Some((at, layer)) = layers.next() else {
         return Ok(None);
     };
     if let Some((second, _)) = layers.next() {
         return refuse(
             second,
-            "a second imagery layer: this viewer draws one imagery layer at a time",
+            "a second imagery layer, laid over the first: this viewer draws one imagery layer at a time",
         );
     }
     no_credential(&layer.credential, &at)?;
     let from = format!("{at}/from");
-    let from = match &layer.from {
+    // A valid document's imagery layer has a source.
+    let Some(source) = &layer.from else {
+        return refuse(at, "an imagery layer with no source");
+    };
+    let from = match source {
         Provider::Tiles(tiles) => {
             let (first, max_level) = match tiles.levels {
                 Some([first, last]) => (first, Some(last)),
@@ -497,10 +546,15 @@ fn imagery(document: &Document) -> Result<Option<Imagery>, Refusal> {
                 "an imagery layer from the address of a description",
             )
         }
+        // The document refuses imagery from a definition.
+        Provider::Ref(_) => {
+            return refuse(format!("{from}/ref"), "an imagery layer from a definition")
+        }
     };
     Ok(Some(Imagery {
         name: layer.name.clone(),
         attribution: layer.attribution.clone(),
+        pictures: layer.pictures.map(Pictures::from),
         from,
     }))
 }
@@ -516,7 +570,11 @@ fn tilesets(document: &Document) -> Result<Vec<Tileset>, Refusal> {
                 );
             }
             let from = format!("{at}/from");
-            let from = match &layer.from {
+            // A valid document's tileset layer has a source.
+            let Some(source) = &layer.from else {
+                return refuse(at, "a tileset layer with no source");
+            };
+            let from = match source {
                 Provider::AssetService(service) => asset(service, format!("{from}/asset-service")),
                 Provider::Url(_) => {
                     return refuse(
@@ -534,12 +592,19 @@ fn tilesets(document: &Document) -> Result<Vec<Tileset>, Refusal> {
                 Provider::Tiles(_) => {
                     return refuse(format!("{from}/tiles"), "a tileset from a template of tiles")
                 }
+                // The document refuses a tileset from a definition.
+                Provider::Ref(_) => {
+                    return refuse(format!("{from}/ref"), "a tileset from a definition")
+                }
             };
             Ok(Tileset {
                 name: layer.name.clone(),
                 from,
-                visible: layer.visible.unwrap_or(true),
-                detail: layer.detail.unwrap_or(1.0),
+                visible: layer.drawn(),
+                fit: TilesetFit {
+                    detail: layer.detail.unwrap_or(1.0),
+                    covers_ground: layer.replaces_ground(),
+                },
             })
         })
         .collect()
@@ -548,6 +613,7 @@ fn tilesets(document: &Document) -> Result<Vec<Tileset>, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuile_atmosphere::LookTuning;
 
     const VALLEY: &str = include_str!("../scenes/valley.yaml");
     const VALLEY_JSON: &str = include_str!("../scenes/valley.json");
@@ -579,15 +645,18 @@ mod tests {
         assert_eq!(clock.start, tuile_atmosphere::Start::At(1_782_061_920.0));
         assert_eq!(clock.rate, 30.0);
         assert_eq!(clock.offset, 0.0);
-        assert!(opened.lit);
+        assert!(opened.air.lit);
         // `clarity: 0.75` between the clear (1.3) and hazy (4.0) presets.
         let turbidity = 0.75 * 1.3 + 0.25 * 4.0;
         let expected = tuile_atmosphere::AtmosphereParams::default().with_turbidity(turbidity);
-        let air = opened.air.expect("an air");
+        let air = opened.air.params.expect("an air");
         assert_eq!(air.mie_scattering, expected.mie_scattering);
-        assert_eq!(opened.look.contrast, Some(1.1));
-        assert_eq!(opened.look.saturation, None, "not stated: the viewer's own");
-        assert_eq!(opened.look.exposure_ev, None);
+        assert_eq!(opened.air.look.contrast, Some(1.1));
+        assert_eq!(
+            opened.air.look.saturation, None,
+            "not stated: the viewer's own"
+        );
+        assert_eq!(opened.air.look.exposure_ev, None);
         assert_eq!(
             opened.ground,
             Some(GroundFrom::Url(
@@ -599,6 +668,7 @@ mod tests {
             Some(Imagery {
                 name: "aerial".into(),
                 attribution: Some("© Example aerial survey".into()),
+                pictures: None,
                 from: ImageryFrom::Template {
                     template: "https://tiles.example/aerial/{z}/{x}/{y}.webp".into(),
                     geographic: false,
@@ -617,7 +687,10 @@ mod tests {
                         path: "/layers/1/from/asset-service".into(),
                     },
                     visible: true,
-                    detail: 2.0,
+                    fit: TilesetFit {
+                        detail: 2.0,
+                        covers_ground: true,
+                    },
                 },
                 Tileset {
                     name: "dam".into(),
@@ -627,8 +700,37 @@ mod tests {
                         path: "/layers/2/from/asset-service".into(),
                     },
                     visible: false,
-                    detail: 1.0,
+                    fit: TilesetFit::default(),
                 },
+            ]
+        );
+    }
+
+    /// A tileset says what it does to the ground under it: `kept`, its
+    /// content stands on it; `replaced` or nothing, it stands for it.
+    #[test]
+    fn a_tilesets_ground_is_the_fit_it_opens_with() {
+        let opened = yaml(
+            "scene: 0\n\
+             layers:\n\
+             \x20 - { name: trees, kind: tileset, from: { asset-service: { service: main, asset: 41 } }, ground: kept }\n\
+             \x20 - { name: face, kind: tileset, from: { asset-service: { service: main, asset: 42 } }, ground: replaced, detail: 2 }\n\
+             \x20 - { name: city, kind: tileset, from: { asset-service: { service: main, asset: 43 } } }\n",
+        )
+        .expect("opens");
+        let fits: Vec<TilesetFit> = opened.tilesets.iter().map(|t| t.fit).collect();
+        assert_eq!(
+            fits,
+            [
+                TilesetFit {
+                    detail: 1.0,
+                    covers_ground: false
+                },
+                TilesetFit {
+                    detail: 2.0,
+                    covers_ground: true
+                },
+                TilesetFit::default(),
             ]
         );
     }
@@ -648,8 +750,8 @@ mod tests {
         };
         let mut air = tuned_before;
         let opened = yaml(VALLEY).expect("opens");
-        opened.tune(&mut air);
-        assert_eq!(air.params, opened.air.expect("an air"));
+        opened.air.tune(&mut air);
+        assert_eq!(air.params, opened.air.params.expect("an air"));
         assert_eq!(air.look.contrast, Some(1.1), "stated");
         assert_eq!(air.look.saturation, Some(0.9), "left as tuned");
         assert_eq!(air.look.exposure_ev, Some(0.5), "left as tuned");
@@ -657,12 +759,35 @@ mod tests {
         let mut air = tuned_before;
         yaml("scene: 0\nlook:\n  exposure_ev: auto\n")
             .expect("opens")
+            .air
             .tune(&mut air);
         assert_eq!(air.look.exposure_ev, None);
         assert_eq!(air.params, tuned_before.params, "no atmosphere stated");
+        // A compensation is the look's, and one that moves is followed.
+        let opened = yaml("scene: 0\nlook:\n  compensation_ev: 0.7\n").expect("opens");
+        opened.air.tune(&mut air);
+        assert_eq!(air.look.compensation_ev, Some(0.7));
+        assert_eq!(opened.air.compensation_ev, None);
+        let moving = "scene: 0\nlook:\n  compensation_ev: { keys: [[0, 0.2], [4, 1]] }\n";
+        let opened = yaml(moving).expect("opens");
+        opened.air.tune(&mut air);
+        assert_eq!(air.look.compensation_ev, Some(0.2));
+        let stops = opened.air.compensation_ev.expect("one that moves");
+        assert!((stops.at(2.0) - 0.6).abs() < 1e-12);
+        // Photographs shaded, by the numbers stated and the engine's own.
+        yaml("scene: 0\nlook:\n  photo_shade: { own_facing: 0.25 }\n")
+            .expect("opens")
+            .air
+            .tune(&mut air);
+        let look = tuile_atmosphere::SkyLook::default().tuned(&air);
+        let expected = tuile_atmosphere::PhotoShade {
+            own_facing: 0.25,
+            ..Default::default()
+        };
+        assert_eq!(look.photo_shade, Some(expected));
         // Nothing said, nothing changed.
         let mut air = tuned_before;
-        yaml("scene: 0\n").expect("opens").tune(&mut air);
+        yaml("scene: 0\n").expect("opens").air.tune(&mut air);
         assert_eq!(air, tuned_before);
     }
 
@@ -681,12 +806,136 @@ mod tests {
         let opened = yaml("scene: 0\n").expect("opens");
         assert_eq!(opened.view, None);
         assert_eq!(opened.clock, None);
-        assert_eq!(opened.air, None);
-        assert_eq!(opened.look, LookTuning::default());
-        assert!(!opened.lit);
+        assert_eq!(opened.air.params, None);
+        assert_eq!(opened.air.look, LookTuning::default());
+        assert!(!opened.air.lit);
         assert_eq!(opened.ground, None);
         assert_eq!(opened.imagery, None);
         assert!(opened.tilesets.is_empty());
+    }
+
+    /// **A scene that moves is played**: a camera of several spans, one
+    /// that follows a subject or one whose pose changes, and a keyed clock.
+    /// The eye starts at the first picture's view; only a moving camera
+    /// drives the eye.
+    #[test]
+    fn a_scene_that_moves_is_played() {
+        let spans = "scene: 0\ncamera:\n  then:\n    - { pose: { eye: { lon: 0, lat: 0, height_m: 1000 }, heading_deg: 0, pitch_deg: 10 }, until: 5 }\n    - { pose: { eye: { lon: 1, lat: 0, height_m: 2000 }, heading_deg: 90, pitch_deg: 20 }, until: 10 }\n";
+        let opened = yaml(spans).expect("played");
+        let played = opened.played.expect("a scene that moves");
+        assert!(played.drives_the_eye);
+        assert_eq!(played.length_s, Some(10.0));
+        let eye = opened.view.expect("a start view");
+        assert_eq!((eye.lon, eye.lat, eye.altitude), (0.0, 0.0, 1000.0));
+        let later = played.scene.view_at(10.0).unwrap().expect("a view");
+        assert!((later.eye.lon - 1.0).abs() < 1e-9, "{later:?}");
+
+        let pitched = "scene: 0\ncamera:\n  pose:\n    eye: { lon: 0, lat: 0, height_m: 1000 }\n    heading_deg: { turn: { from_deg: 0, rate_deg_s: 3 } }\n    pitch_deg: { keys: [[0, 10], [5, 20]] }\n";
+        let opened = yaml(pitched).expect("played");
+        assert!(opened.played.expect("a turning camera").drives_the_eye);
+
+        let followed = "scene: 0\ncamera:\n  follow:\n    subject: { lon: 0, lat: 0, height_m: 1000 }\n    heading_deg: 0\n    pitch_deg: 20\n    distance_m: 500\n";
+        assert!(yaml(followed).expect("played").played.is_some());
+
+        let keyed = "scene: 0\ntime:\n  at: \"2026-06-21T12:00:00Z\"\n  pace: { keys: [[0, 0], [10, 600]] }\n";
+        let opened = yaml(keyed).expect("played");
+        let played = opened.played.expect("a keyed clock");
+        assert!(!played.drives_the_eye);
+        assert_eq!(opened.view, None);
+        let clocks = played.scene.clocks(10.0);
+        assert_eq!(clocks.scene_s, 600.0);
+        assert!(opened.clock.is_some());
+
+        // A still scene is a start view, as it always was.
+        let still = "scene: 0\ncamera:\n  pose:\n    eye: { lon: 0, lat: 0, height_m: 1000 }\n    heading_deg: 0\n    pitch_deg: 10\n";
+        assert_eq!(yaml(still).expect("opens").played, None);
+    }
+
+    /// **A scene's trail and text are played**, on a still camera too: what
+    /// they draw changes with the shown second. A scene that states no time
+    /// leaves the viewer's clock alone while it plays.
+    #[test]
+    fn a_scene_with_marks_is_played() {
+        let marks = "scene: 0\ndefine:\n  peak: { lon: 0, lat: 0, height_m: 9 }\n  walk: { timed: { of: { line: [[0, 0, 0], [1, 0, 0]] }, stops: [[0, 0], [1, 9]] } }\nlayers:\n  - { name: peak, kind: text, from: { ref: peak }, text: Peak, size_ln: 30, colour: \"#ffffff\", visible: { from: 2, for_s: 3 } }\n  - { name: walk, kind: trail, from: { ref: walk }, width_ln: 4, colour: \"#ffffff\" }\n";
+        let opened = yaml(marks).expect("drawn");
+        let played = opened.played.expect("marks are played");
+        assert!(!played.drives_the_eye);
+        assert!(!played.sets_the_instant, "no time: the viewer's clock");
+        assert_eq!(played.scene.texts.len(), 1);
+        assert_eq!(played.scene.trails.len(), 1);
+
+        let timed = format!("{marks}time:\n  at: \"2026-06-21T12:00:00Z\"\n");
+        assert!(
+            yaml(&timed)
+                .expect("drawn")
+                .played
+                .expect("played")
+                .sets_the_instant
+        );
+    }
+
+    /// A host's camera module: its eye along the Earth's x axis, looking
+    /// at the centre, its instant ten scene seconds a shown second after
+    /// `time.at`.
+    struct Rig;
+
+    impl tuile_scene::PoseSignal for Rig {
+        fn at(&self, shown_s: f64) -> Result<tuile_scene::SignalFrame, String> {
+            Ok(tuile_scene::SignalFrame {
+                pose: tuile_scene::SignalPose {
+                    eye_ecef: [7e6 + shown_s, 0.0, 0.0],
+                    forward: [-1.0, 0.0, 0.0],
+                    up: [0.0, 0.0, 1.0],
+                    fovy_deg: 40.0,
+                },
+                places: Default::default(),
+                at_unix: Some(1_782_021_600.0 + 10.0 * shown_s),
+            })
+        }
+    }
+
+    impl tuile_scene::PoseSignalFactory for Rig {
+        fn init(
+            &self,
+            _init: &tuile_scene::SignalInit,
+        ) -> Result<Box<dyn tuile_scene::PoseSignal>, String> {
+            Ok(Box::new(Rig))
+        }
+    }
+
+    /// **A camera that is an author's module is played**, once the host
+    /// offers it: the eye the module gives on every frame, to the bit, and
+    /// the module's clock. Offered nothing, it is refused at its `use`,
+    /// naming the module.
+    #[test]
+    fn a_camera_module_is_played() {
+        let digest = format!("sha256:{}", "7".repeat(64));
+        let text = format!(
+            "scene: 0\n\
+             time: {{ at: \"2026-06-21T06:00:00Z\", chapters: {{ end: 4 }}, pace: {{ use: rig }} }}\n\
+             define:\n  \
+               rig: {{ module: {{ from: {{ url: \"https://example.org/rig.wasm\" }}, digest: \"{digest}\", implements: pose-signal }} }}\n\
+             camera: {{ use: rig, until: end }}\n"
+        );
+        let document = tuile_scene::from_yaml(&text).expect("a document");
+        let e = opened(&document).expect_err("no module offered");
+        assert_eq!(e.path, "/camera/use");
+        assert!(e.why.contains(&digest), "{}", e.why);
+        let signals = Signals::default().with(&digest, std::sync::Arc::new(Rig));
+        let played_scene = opened_with(&document, &signals).expect("played");
+        let played = played_scene.played.expect("a module's camera");
+        assert!(played.drives_the_eye);
+        assert_eq!(played.length_s, Some(4.0));
+        let camera = played.scene.view_at(2.0).unwrap().expect("a view").camera();
+        assert_eq!(camera.position.to_array(), [7e6 + 2.0, 0.0, 0.0]);
+        assert_eq!(camera.direction.to_array(), [-1.0, 0.0, 0.0]);
+        let clocks = played.scene.clocks(2.0);
+        let instant = clocks.at_unix.expect("a date") + clocks.scene_s;
+        assert!(
+            (instant - (1_782_021_600.0 + 20.0)).abs() < 1e-6,
+            "{instant}"
+        );
+        assert_eq!(played_scene.clock.expect("a clock").rate, 1.0);
     }
 
     /// A document's own refusal reaches the viewer with its node.
@@ -728,12 +977,16 @@ mod tests {
                 "/camera/pose/pitch_deg",
             ),
             (
+                &format!("{pose}    pitch_deg: 10\n  field_deg: 40\n"),
+                "/camera/field_deg",
+            ),
+            (
                 "camera:\n  pose:\n    eye: { lon: 0, lat: 0, height_m: 0.5 }\n    heading_deg: 0\n    pitch_deg: 10\n",
                 "/camera/pose/eye/height_m",
             ),
             (
-                "ground:\n  from: { catalogue: example.terrain }\n",
-                "/ground/from/catalogue",
+                "camera:\n  then: [{ pose: { eye: { lon: 0, lat: 0, height_m: 1000 }, heading_deg: 0, pitch_deg: 10 }, until: 5 }]\n  clear: { clearance_m: 60, level: 12 }\n",
+                "/camera/clear",
             ),
             (
                 "ground:\n  from: { url: \"https://t.example/layer.json\" }\n  attribution: x\n",
@@ -784,7 +1037,7 @@ mod tests {
             ),
             (
                 include_str!("../../tuile-scene/tests/examples/catalogue.yaml"),
-                Some("/ground/from/catalogue"),
+                Some("/layers/1"),
             ),
             (
                 include_str!("../../tuile-scene/tests/examples/tilesets.yaml"),
@@ -810,18 +1063,5 @@ mod tests {
         ] {
             yaml(&format!("scene: 0\n{part}")).expect("opens");
         }
-    }
-
-    #[test]
-    fn a_files_name_says_its_notation() {
-        use std::path::Path;
-        assert_eq!(
-            notation_of(Path::new("a/valley.yaml")),
-            Some(Notation::Yaml)
-        );
-        assert_eq!(notation_of(Path::new("valley.YML")), Some(Notation::Yaml));
-        assert_eq!(notation_of(Path::new("valley.json")), Some(Notation::Json));
-        assert_eq!(notation_of(Path::new("valley.toml")), None);
-        assert_eq!(notation_of(Path::new("valley")), None);
     }
 }

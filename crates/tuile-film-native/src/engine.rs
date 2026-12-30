@@ -12,7 +12,7 @@ use tuile_bake::tiles::Tiles;
 use tuile_farm::produce::{Failed, Host, Stretch};
 use tuile_repository::Objects;
 
-use crate::render::{render, AbsentTiles, Order};
+use crate::render::{render, AbsentTiles, Order, RenewedTile};
 use crate::setup::{film_sink, placed_sun};
 use crate::source::{Film, Sources};
 use crate::Error;
@@ -31,6 +31,10 @@ pub struct Rendering {
     /// The sun's azimuth and elevation, in degrees, where the film begins.
     /// `None`: the look's own direction.
     pub sun: Option<(f64, f64)>,
+    /// The scene the film is written as, when it is: its route, its names
+    /// and each frame's light, drawn with the ground
+    /// ([`tuile_film::SceneFilm::overlays`]). It is in the film's name.
+    pub scene: Option<tuile_film::SceneFilm>,
 }
 
 /// How a film is to be rendered, as a caller writes it — the command line of
@@ -409,8 +413,60 @@ impl RenderSpec {
             codec: Some(self.codec.clone()),
             bitrate: self.mbps.map_or(0, |mbps| (mbps * 1e6) as u32),
             sun: self.sun,
+            scene: None,
         })
     }
+
+    /// The rendering of `film`, over this spec: the scene's air and look
+    /// over the environment's, its tileset, and the instants its document
+    /// dates. What the spec states itself wins over the scene.
+    pub fn rendering_of(&self, film: &tuile_film::SceneFilm) -> Result<Rendering, Error> {
+        if film.instant(1).is_some() && (self.clock.is_some() || self.sun.is_some()) {
+            return Err(
+                "the scene dates its frames, and their light is asked again: --clock or --sun"
+                    .into(),
+            );
+        }
+        let mut air = tuile_atmosphere::AirTuning::from_env()?;
+        film.tune(&mut air);
+        let mut spec = self.clone();
+        spec.atmosphere |= film.lit();
+        if let (None, Some(tileset)) = (&spec.tileset, &film.sources().tileset) {
+            let asset = asset_of(&tileset.from)?;
+            spec.tileset = Some(format!("ion:{asset}"));
+            spec.tileset_sse = spec
+                .tileset_sse
+                .or(Some(crate::tileset::TILESET_ERROR_PX / tileset.detail));
+        }
+        if let (None, Some(first)) = (&spec.clock, film.instant(1)) {
+            // Where the scene's clock is keyed no one step says it: each
+            // frame's light is the scene's own, and this is its start.
+            let clock = tuile_tape::Clock {
+                start_utc: first,
+                seconds_per_frame: 0.0,
+            };
+            spec.clock = Some(clock.to_arg());
+        }
+        let mut rendering = spec.rendering_under(&air)?;
+        rendering.scene = Some(film.clone());
+        Ok(rendering)
+    }
+}
+
+/// The name a scene gives the service a film is baked from.
+const SERVICE: &str = "ion";
+
+/// The asset a scene names, of the one service there is.
+pub fn asset_of(from: &tuile_scene::AssetService) -> Result<i64, Error> {
+    if from.service != SERVICE {
+        return Err(format!(
+            "the scene names the asset service {:?}: a film's is {SERVICE:?}",
+            from.service
+        )
+        .into());
+    }
+    // At most 2^53 - 1: the document's own bound.
+    Ok(from.asset as i64)
 }
 
 impl RenderSpec {
@@ -472,7 +528,9 @@ pub fn film_prefix(packs: &str, rendering: &Rendering) -> String {
 #[cfg(test)]
 const FROZEN_DEFAULT_LOOK: &str = "ff9e7af3dbfa95e5";
 
-const LATER_FIELDS: [&str; 14] = [
+const LATER_FIELDS: [&str; 15] = [
+    // A film from a tape: no scene, the films there were.
+    ", scene: None",
     ", clock: None",
     ", sun_scale: 1.0",
     ", moon_scale: 1.0",
@@ -484,7 +542,10 @@ const LATER_FIELDS: [&str; 14] = [
     // The air's refractivity at the Earth's (`tuile_atmosphere::refraction`):
     // the name a film had before the medium carried it.
     ", refractivity: 0.000287, refractivity_scale_height: 9600.0",
-    ", camera: CameraResponse { follows: 0.75, night_depth_ev: 3.0, white_adaptation: 0.35, meter_reflectance: 0.18, meter_floor: 1.0 }",
+    // Its shown floor at a sixteenth, the floor every film had before the
+    // value was stated: a film at the default since, a sixty-fourth, is
+    // another picture and has another name.
+    ", camera: CameraResponse { follows: 0.75, night_depth_ev: 3.0, white_adaptation: 0.35, meter_reflectance: 0.18, meter_floor: 1.0, shown_floor: 0.0625 }",
     // The veil's bound at its default, no bound (`tuile_atmosphere::veil`),
     // and its release, which a film without a bound never reads.
     ", veil_bound: 0.0",
@@ -536,6 +597,10 @@ fn canonical(rendering: &Rendering) -> String {
     for field in LATER_FIELDS {
         text = text.replacen(field, "", 1);
     }
+    // The look's compensation, at none: read to the comma after it. Its text
+    // is also how 0.05 begins, and what were left of that would be read as
+    // the last digit of the exposure before it, another film's name.
+    text = text.replacen(", compensation_ev: 0.0, ", ", ", 1);
     // The order's `stitch` field is gone: the ground is always stitched. Its
     // text, always `true` for a film that is drawn, stays in the name, so
     // that no film is renamed by the field's removal.
@@ -666,7 +731,17 @@ impl Engine {
             self.rendering.bitrate,
             self.rendering.codec.as_deref(),
         )?;
-        let drawn = render(&sources, &film, &order, &mut (), sink.as_mut(), &mut ()).await;
+        let mut scene = self
+            .rendering
+            .scene
+            .as_ref()
+            .map(|scene| scene.overlays(order.look));
+        let mut nothing = ();
+        let overlays: &mut dyn tuile_film::Overlays = match &mut scene {
+            Some(scene) => scene,
+            None => &mut nothing,
+        };
+        let drawn = render(&sources, &film, &order, overlays, sink.as_mut(), &mut ()).await;
         say_revalidations(frames, &sources);
         drawn?;
         Ok(())
@@ -698,6 +773,13 @@ impl Host for Engine {
         self.film.clone()
     }
 
+    /// Nothing yet: each chunk's bake fetches what it reads into the tile
+    /// store itself, and what the whole film shares — the sun's place, the
+    /// night lights' plan — is worked out when the engine is opened.
+    fn shared(&self, _frames: Stretch) -> Result<(), Failed> {
+        Ok(())
+    }
+
     fn bake(&self, frames: Stretch, out: &Path) -> Result<(), Failed> {
         if self.bake.token.is_empty() && self.bake.needs_token() {
             return Err(Failed::for_good(
@@ -723,9 +805,13 @@ impl Host for Engine {
 
 /// What a render's failure `e` is to the production. Tiles absent from the
 /// store fail for good — the same tiles would be absent on the next try —
-/// each of them said through `say` first, a line apiece; anything else is
-/// worth another try.
+/// each of them said through `say` first, a line apiece. A tile renewed since
+/// the bake fails until its frames are baked again. Anything else is worth
+/// another try.
 fn failed_render(e: &Error, say: &mut dyn FnMut(&str)) -> Failed {
+    if let Some(renewed) = e.downcast_ref::<RenewedTile>() {
+        return Failed::until_baked(renewed.to_string());
+    }
     match e.downcast_ref::<AbsentTiles>() {
         Some(absent) => {
             for line in absent.lines() {
@@ -740,6 +826,7 @@ fn failed_render(e: &Error, say: &mut dyn FnMut(&str)) -> Failed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuile_farm::produce::Retry;
 
     #[test]
     fn a_render_short_of_tiles_says_each_of_them_and_fails_for_good() {
@@ -755,7 +842,7 @@ mod tests {
         let failed = failed_render(&(Box::new(absent) as Error), &mut |line: &str| {
             said.push(line.to_string())
         });
-        assert!(!failed.again, "the same tiles would be absent again");
+        assert_eq!(failed.retry, Retry::Never, "they would be absent again");
         assert_eq!(
             said,
             [
@@ -770,8 +857,25 @@ mod tests {
         let mut said = Vec::new();
         let other: Error = "the encoder went away".into();
         let failed = failed_render(&other, &mut |line: &str| said.push(line.to_string()));
-        assert!(failed.again);
+        assert_eq!(failed.retry, Retry::Same);
         assert!(said.is_empty());
+    }
+
+    /// A tile renewed since the bake is named, and sends its frames back to
+    /// be baked: rendering the same pack again would meet it again.
+    #[test]
+    fn a_render_that_meets_a_renewed_tile_asks_for_its_bake() {
+        let renewed = RenewedTile {
+            layer: "asset-2".into(),
+            at: (18, 130175, 94701),
+        };
+        let failed = failed_render(&(Box::new(renewed) as Error), &mut |_| {});
+        assert_eq!(failed.retry, Retry::Baked);
+        assert!(
+            failed.why.contains("18/130175/94701 of layer asset-2"),
+            "{}",
+            failed.why
+        );
     }
 
     #[test]
@@ -836,20 +940,24 @@ mod tests {
         );
     }
 
-    /// A rendering at the defaults, its ground's smoothing stated: off,
-    /// the order's default when [`FROZEN_DEFAULT_LOOK`] was recorded, so the
-    /// frozen name stays the name of this very rendering. The order's default
-    /// since (geometry) is another picture, another name: see
+    /// A rendering at the defaults, its ground's smoothing and its shown
+    /// floor stated: off and a sixteenth, the defaults when
+    /// [`FROZEN_DEFAULT_LOOK`] was recorded, so the frozen name stays the
+    /// name of this very rendering. The defaults since (geometry, a
+    /// sixty-fourth) are another picture, another name: see
     /// `a_film_is_kept_under_its_packs_and_its_look_and_not_under_its_frames`.
     fn rendering() -> Rendering {
+        let mut order = Order {
+            smooth: tuile_film::smoothing::Smooth::Off,
+            ..Order::default()
+        };
+        order.look.camera.shown_floor = 1.0 / 16.0;
         Rendering {
-            order: Order {
-                smooth: tuile_film::smoothing::Smooth::Off,
-                ..Order::default()
-            },
+            order,
             codec: None,
             bitrate: 12_000_000,
             sun: None,
+            scene: None,
         }
     }
 
@@ -898,6 +1006,9 @@ mod tests {
             night_lights: None,
             night: Default::default(),
             substitute: None,
+            sources: None,
+            addressed: Default::default(),
+            detail: Vec::new(),
         }
     }
 
@@ -986,6 +1097,7 @@ mod tests {
         // The name of a default rendering, frozen: what it was before any
         // later field existed. A change here renames every film.
         assert!(!canonical(&rendering()).contains("night_lights"));
+        assert!(!canonical(&rendering()).contains("compensation_ev"));
         assert_eq!(
             film,
             format!("films/abc.references/{}", FROZEN_DEFAULT_LOOK)
@@ -1049,6 +1161,13 @@ mod tests {
             |r| r.order.scale = 0.5,
             |r| r.order.supersample = 1,
             |r| r.order.look.exposure_ev = 1.6,
+            |r| r.order.look.compensation_ev = 0.5,
+            // A twentieth of a stop, by either setting: two films.
+            |r| {
+                r.order.look.exposure_ev = 1.0;
+                r.order.look.compensation_ev = 0.05
+            },
+            |r| r.order.look.exposure_ev = 1.05,
             |r| r.order.look.shadow = 1.0,
             |r| r.order.look.haze = Some(tuile_film::Haze::default()),
             |r| r.order.tone = crate::Tone::Off,
@@ -1058,6 +1177,7 @@ mod tests {
             |r| r.order.stereo = Some(tuile_film::Stereo::default()),
             |r| r.order.look.camera.follows = 0.6,
             |r| r.order.look.camera.meter_reflectance = 0.25,
+            |r| r.order.look.camera.shown_floor = 1.0 / 64.0,
             |r| r.order.look.veil_bound = 3.0,
             |r| r.order.look.march_steps = [16, 24],
             |r| r.order.look.highlight_knee = 0.6,

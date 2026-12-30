@@ -61,7 +61,8 @@ while let Some(frame) = tape.next_frame() {
 A tape can carry a whole interactive session ([`session`]): beside each
 frame's camera, the wall and scene clocks it was drawn at, its viewport and
 render origin (`/viewer/frame`), what the atmosphere lit it with
-(`/viewer/sky`), the input before it (`/viewer/input`) — and the picture the
+(`/viewer/sky`), the input before it (`/viewer/input`), what the host and
+the viewer did, in a few words each (`/viewer/notes`) — and the picture the
 viewer drew, as it was on the screen (`/frame`, `foxglove.CompressedImage`,
 JPEG or PNG), carrying the index of the frame it shows. The viewer writes
 one with `--record <file.mcap>`; `session::read` and
@@ -69,6 +70,16 @@ one with `--record <file.mcap>`; `session::read` and
 camera and the clocks are what a replay needs to put the renderer back at any
 frame; the pictures are what was seen. `tuile-record` makes a film, a
 Parquet sidecar and a diagnosis of one.
+
+A tape on disk — a trajectory, a desktop's session or trace — is opened with
+`Tape::recording`, its chunks compressed. A host with no file to record
+into, a page, records with `Tape::in_memory` and gets the bytes back from
+`Tape::finish_in_memory`: the same format, its chunks **not compressed**, so
+that a reader built without zstd — a page's wasm module has no C to link it
+against — opens it. `Tape::held_bytes` says how much such a tape holds, for
+the host to bound it. Every reader has a form that takes bytes
+(`Tape::replaying_bytes`, `session::read_bytes`, `messages_in`, …), so a
+tape handed to a page is read where it is.
 
 [`scan::picture_stats`] measures a picture against the camera that drew it:
 the sky's and the ground's mean luma, the star-like points, the black pixels.
@@ -129,6 +140,15 @@ field of view linearly, the look by a rotation that stays normalised and
 continuous), and says when the tape is over. The period is the tape's own
 when it states one, else the caller's; a tape with neither is refused, never
 guessed at.
+
+## A film from a tape
+
+[`film::cameras`] gives the cameras of a film of so many pictures a second. A
+recorded session states the wall instant of each frame (`/viewer/frame`), at
+a display's uneven pace: its cameras are resampled by those instants, so that
+the film plays at the speed flown. A tape that states none was written frame
+by frame, and is one picture a camera, to the bit. The camera messages' log
+time decides nothing: it is the frame index in both.
 
 ## Where it sits
 

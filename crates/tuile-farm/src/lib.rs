@@ -17,15 +17,24 @@ use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub mod artifacts;
 pub mod assemble;
+pub mod chunk;
 pub mod composite;
 pub mod compress;
 pub mod concat;
+pub mod drain;
+pub mod executor;
 pub mod job;
 pub mod jobs;
 pub mod launch;
+pub mod listen;
+pub mod memory;
+pub mod modules;
 pub mod produce;
 pub mod progress;
+pub mod saturation;
+pub mod service;
 
 /// What went wrong, in terms a job script can act on.
 #[derive(Debug, thiserror::Error)]

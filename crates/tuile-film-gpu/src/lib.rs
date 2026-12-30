@@ -6,6 +6,8 @@
 mod atmosphere;
 mod cover;
 mod frame;
+mod limits;
+mod passes;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,7 +28,7 @@ pub use frame::{shadow_reach, FrameUniform, SunView, TileFrame};
 /// How many tiles may be resident at once. Fixed because the scan that bins
 /// pixels by tile runs over all of them in one workgroup; it matches
 /// `MAX_SLOTS` in `bin.wgsl`.
-pub const MAX_SLOTS: u32 = 16384;
+pub const MAX_SLOTS: u32 = 65_536;
 /// Dynamic uniform offsets must be 256-aligned on every backend.
 const SLOT_STRIDE: u64 = 256;
 
@@ -46,7 +48,8 @@ const OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What [`FilmGpu::write_linear`] writes: 32-bit floats, a disc thousands of
 /// times white kept as it is.
 pub const LINEAR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
-/// The side of the sun's map, in texels, where the device allows it.
+/// The side of the sun's map, in texels, on every device: one that draws
+/// smaller textures is refused ([`Settings::fits`]).
 const SHADOW_SIDE: u32 = 4096;
 /// The most maps of the sun a frame draws: one for each sample of a
 /// supersampled pixel, up to this many, each on its grid moved by a
@@ -78,6 +81,13 @@ pub enum FilmGpuError {
     Overlay(&'static str),
     #[error("waiting for the card: {0}")]
     Poll(String),
+    #[error("the sun's map is {0} texels a side and the device draws at most {1}")]
+    ShadowMapTooLarge(u32, u32),
+    /// A host's pass over the picture refused the frame
+    /// ([`FilmGpu::set_picture_passes`]): not ready for it, or its uniform
+    /// written wrong.
+    #[error("{0}")]
+    Pass(String),
 }
 
 /// The steepest slope to the sun a caster's edges are pushed back for, as
@@ -421,6 +431,13 @@ pub struct FilmGpu {
     /// the queries in flight, and what came back of them by pass.
     profiler: GpuProfiler,
     pass_times: BTreeMap<String, PassTime>,
+    /// A host's passes over the picture ([`Self::set_picture_passes`]),
+    /// their group, and what turns the depth into a distance for them.
+    picture_passes: tuile_extension::gpu::Passes,
+    picture_passes_bg: Option<wgpu::BindGroup>,
+    picture_passes_eye: wgpu::Buffer,
+    /// The scene's clock of the frame drawn ([`Self::set_clock`]).
+    clock: tuile_extension::Clock,
 }
 
 /// One kind of pass, timed by the card's own clock: its seconds over every
@@ -659,6 +676,40 @@ fn bind_tile(
             entry(5, wgpu::BindingResource::TextureView(sea.unwrap_or(white))),
         ],
     })
+}
+
+/// `present`'s module, with a host's passes (`passes::wgsl`).
+fn present_source(passes: &tuile_extension::gpu::Passes) -> String {
+    format!(
+        "{}{}\n{}{}{}{}",
+        atmosphere::declarations(1),
+        tuile_atmosphere::hillaire::WGSL,
+        tuile_atmosphere::gpu::SEEN_WGSL,
+        include_str!("shaders/air.wgsl"),
+        passes::wgsl(passes),
+        include_str!("shaders/present.wgsl")
+    )
+}
+
+impl FilmGpu {
+    /// `present` built again for `passes`, on the groups it reads already.
+    fn present_pipeline(&self, passes: &tuile_extension::gpu::Passes) -> wgpu::ComputePipeline {
+        let own = self.pipelines.present.get_bind_group_layout(0);
+        let air = self.pipelines.present.get_bind_group_layout(1);
+        let mut groups = vec![Some(&own), Some(&air)];
+        if let Some(layout) = passes.layout() {
+            groups.extend([None, Some(layout)]);
+        }
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("film present"),
+                bind_group_layouts: &groups,
+                immediate_size: 0,
+            });
+        let module = shader(&self.device, "film present", &present_source(passes));
+        compute(&self.device, &module, "present", Some(&layout))
+    }
 }
 
 fn shader(device: &wgpu::Device, name: &str, body: &str) -> wgpu::ShaderModule {
@@ -1234,18 +1285,8 @@ impl FilmGpu {
             ],
             immediate_size: 0,
         });
-        let present_module = shader(
-            &device,
-            "film present",
-            &format!(
-                "{}{}\n{}{}{}",
-                atmosphere::declarations(1),
-                tuile_atmosphere::hillaire::WGSL,
-                tuile_atmosphere::gpu::SEEN_WGSL,
-                include_str!("shaders/air.wgsl"),
-                include_str!("shaders/present.wgsl")
-            ),
-        );
+        let no_passes = tuile_extension::gpu::Passes::none(passes::GROUP, compute_only);
+        let present_module = shader(&device, "film present", &present_source(&no_passes));
         let present_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("film present"),
             bind_group_layouts: &[Some(&present_bgl), Some(&atmosphere_bgl)],
@@ -1449,7 +1490,7 @@ impl FilmGpu {
         // The sun's map, for a look that has shadows; a texel that shades
         // nothing otherwise, since a binding may not be empty.
         let shadow_side = if settings.look.shadow > 0.0 {
-            SHADOW_SIDE.min(device.limits().max_texture_dimension_2d)
+            SHADOW_SIDE
         } else {
             1
         };
@@ -1589,6 +1630,15 @@ impl FilmGpu {
             linear_bgl,
             profiler,
             pass_times: BTreeMap::new(),
+            picture_passes: no_passes,
+            picture_passes_bg: None,
+            picture_passes_eye: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("film passes' eye"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            clock: tuile_extension::Clock::default(),
             device,
             queue,
             settings,
@@ -2644,10 +2694,12 @@ impl FilmGpu {
         self.sea = field.filter(|f| !f.is_empty());
     }
 
-    /// The neighbours of a tile at `coord` that lend their masks to the
-    /// derivation of its sea — west, east, north, south: the resident tile
-    /// at its own level, or its parent's quadrant standing in — and the
-    /// bits of the sides with neither.
+    /// The neighbours of a tile at `coord` that lend to the derivation of
+    /// its sea — west, east, north, south: the resident tile at its own
+    /// level, or its parent's quadrant standing in — its sea once derived,
+    /// its colour with it, its mask until then; and the bits of the sides
+    /// with neither, or with a sea still to be derived, which the tile is
+    /// derived again with when it is.
     fn sea_neighbours(
         &self,
         coord: (u32, u64, u64),
@@ -2664,11 +2716,17 @@ impl FilmGpu {
             (x, (y + 1 < down).then_some(y + 1)),
             (x, y.checked_sub(1)),
         ];
+        // What a tile lends: the view, whether it is a sea derived, and
+        // whether it is settled — a mask lent by a tile whose sea is still
+        // to be derived is not, and the side stays lacking.
         let lent = |at: (u32, u64, u64)| {
             let r = self.resident.get(self.sea_coords.get(&at)?)?;
             match (&r.sea, r.land) {
-                (Some(sea), _) => Some(&sea.mask),
-                (None, true) => Some(&self.land),
+                (Some(sea), _) => Some(match &sea.derived {
+                    Some((_, view)) => (view, true, true),
+                    None => (&sea.mask, false, false),
+                }),
+                (None, true) => Some((&self.land, false, true)),
                 (None, false) => None,
             }
         };
@@ -2676,16 +2734,21 @@ impl FilmGpu {
         let found = std::array::from_fn(|side| {
             let (nx, ny) = sides[side];
             let ny = ny?;
-            if let Some(view) = lent((level, nx, ny)) {
-                return Some((view, tuile_sea::SeaNeighbour::WHOLE));
+            let own = lent((level, nx, ny)).map(|l| (l, tuile_sea::SeaNeighbour::WHOLE));
+            let parent = || {
+                (level > 0)
+                    .then(|| lent((level - 1, nx / 2, ny / 2)))
+                    .flatten()
+                    .map(|l| (l, tuile_sea::SeaNeighbour::quadrant_of_parent(nx, ny)))
+            };
+            let Some(((view, derived, settled), place)) = own.or_else(parent) else {
+                lacking |= 1 << side;
+                return None;
+            };
+            if !settled {
+                lacking |= 1 << side;
             }
-            if level > 0 {
-                if let Some(view) = lent((level - 1, nx / 2, ny / 2)) {
-                    return Some((view, tuile_sea::SeaNeighbour::quadrant_of_parent(nx, ny)));
-                }
-            }
-            lacking |= 1 << side;
-            None
+            Some((view, if derived { place.derived() } else { place }))
         });
         (found, lacking)
     }
@@ -2758,6 +2821,8 @@ impl FilmGpu {
                 r.view.as_ref(),
                 Some(&derived.1),
             );
+            let (derived_texture, derived_view, _blind) = derived;
+            let derived = (derived_texture, derived_view);
             let Some(r) = self.resident.get_mut(&key) else {
                 continue;
             };
@@ -2861,6 +2926,9 @@ impl FilmGpu {
         // The frame's light, from the air, before anything reads the sun:
         // worked out once from the frame's own camera, so both eyes share it.
         self.light_frame(&shot.frame, selection)?;
+        // A host's passes, asked for the frame before anything is recorded:
+        // a frame one of them is not ready for fails here.
+        self.picture_passes_for(shot)?;
         // The sun's view, fitted to the frame's own camera and placed for
         // this one: the same map, ground for ground, in either eye.
         let sun = self
@@ -2891,6 +2959,11 @@ impl FilmGpu {
         for mesh in overlays {
             if let Some(fault) = mesh.fault() {
                 return Err(FilmGpuError::Overlay(fault));
+            }
+            if mesh.depth == OverlayDepth::Scene {
+                return Err(FilmGpuError::Overlay(
+                    "a film does not light a mesh by its scene: state its colours as seen, tested against the terrain",
+                ));
             }
             if mesh.indices.is_empty() || !mesh.eyes.shows(shot.eye) {
                 continue;
@@ -3184,9 +3257,13 @@ impl FilmGpu {
                     view: &self.targets.depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        // Kept only for overlays to be tested against, and
-                        // for the ground projected shadows fall on.
-                        store: if overlaid || !projected.is_empty() {
+                        // Kept only for overlays to be tested against, for
+                        // the ground projected shadows fall on, and for the
+                        // distance a host's passes read.
+                        store: if overlaid
+                            || !projected.is_empty()
+                            || !self.picture_passes.is_empty()
+                        {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -3355,6 +3432,9 @@ impl FilmGpu {
             pass.set_pipeline(&self.pipelines.present);
             pass.set_bind_group(0, &self.targets.present_bg, &[]);
             pass.set_bind_group(1, &self.atmosphere.bind, &[]);
+            if let Some(passes) = &self.picture_passes_bg {
+                pass.set_bind_group(passes::GROUP, passes, &[]);
+            }
             pass.dispatch_workgroups(
                 self.settings.width.div_ceil(8),
                 self.settings.height.div_ceil(8),
@@ -3451,6 +3531,7 @@ impl FilmGpu {
             .try_normalize()
             .unwrap_or(base.to_sun.as_dvec3());
         let ground = self.ground_under(frame.eye, selection)?;
+        let compensation_ev = base.compensation_ev + light.illumination.compensation_ev;
         let key = atmosphere::LightKey {
             params,
             frame_eye: frame.eye,
@@ -3459,7 +3540,7 @@ impl FilmGpu {
             to_sun,
             moon: light.illumination.moon,
             instant: light.instant,
-            compensation_ev: light.illumination.compensation_ev,
+            compensation_ev,
         };
         if self.light_key == Some(key) {
             return Ok(());
@@ -3486,7 +3567,7 @@ impl FilmGpu {
             tuile_atmosphere::hillaire::Moment {
                 to_sun_ecef: to_sun,
                 moon,
-                compensation_ev: light.illumination.compensation_ev,
+                compensation_ev,
             },
             &metering,
             tuile_atmosphere::Calibration {

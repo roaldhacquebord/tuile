@@ -101,11 +101,95 @@ pub const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormS
 /// bound the near/far ratio; if that is ever not enough, reverse-Z is the fix
 /// for precision and it is orthogonal to this.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+/// How many times finer than a pixel's wide side its imagery is read, at the
+/// most: what the material's sampler allows.
+pub(crate) const ANISOTROPY: u16 = 16;
+
 /// Where the imagery slots start in the material bind group; slot `i` is at
 /// `IMAGERY_BINDING_0 + i`. Must match `shader.wgsl`.
 pub(crate) const IMAGERY_BINDING_0: u32 = 5;
 /// The tile's sea texture: its water mask, and what is derived from it.
 pub(crate) const SEA_BINDING: u32 = 4;
+
+/// The sun's map in the ground's fragment stage: one depth texture, read
+/// through a comparison sampler (`shader.wgsl`). Never counted out of the
+/// imagery: the ground binds it only where the stage has this many units
+/// left once the imagery slots, the tile's own textures and the
+/// atmosphere's tables are counted ([`shadow_unit`]), and a device without
+/// them draws no shadows rather than a slot less of imagery.
+pub const SHADOW_TEXTURES: u32 = 1;
+
+/// Whether a ground stage that binds `max_sampled_textures_per_stage`
+/// textures, built for `imagery_slots` imagery slots, has the units the
+/// sun's map takes ([`SHADOW_TEXTURES`]) to spare: what is left of it once
+/// the imagery, the tile's own textures
+/// ([`tuile_core::raster::TILE_TEXTURES`]) and the physical atmosphere's
+/// tables ([`tuile_atmosphere::gpu::GROUND_TEXTURES`]) are bound. Not on
+/// WebGL2 or the WebGPU baseline (16 units: their imagery takes them all);
+/// on a device whose imagery stops at the host's ceiling, it has.
+pub fn shadow_unit(max_sampled_textures_per_stage: u32, imagery_slots: u32) -> bool {
+    let bound =
+        imagery_slots + tuile_core::raster::TILE_TEXTURES + tuile_atmosphere::gpu::GROUND_TEXTURES;
+    max_sampled_textures_per_stage.saturating_sub(bound) >= SHADOW_TEXTURES
+}
+
+/// How the ground's stage reads the sun's maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SunMaps {
+    /// Not at all: the stage has no unit for them ([`shadow_unit`]).
+    Unbound,
+    /// Through the comparison alone: a shadow's edge is as crisp as its map.
+    /// OpenGL, where a texture read through a comparison cannot also be read
+    /// as plain depths.
+    Compared,
+    /// As depths too: how far a caster stands is known, and its shadow's
+    /// edge is as soft as the sun is wide there.
+    Read,
+}
+
+impl SunMaps {
+    pub(crate) fn of(device: &wgpu::Device, shadow_unit: bool) -> Self {
+        match (shadow_unit, on_opengl(device)) {
+            (false, _) => Self::Unbound,
+            (true, true) => Self::Compared,
+            (true, false) => Self::Read,
+        }
+    }
+
+    /// Whether the ground binds the maps.
+    pub(crate) fn bound(self) -> bool {
+        self != Self::Unbound
+    }
+}
+
+/// Whether the device draws through OpenGL.
+pub(crate) fn on_opengl(device: &wgpu::Device) -> bool {
+    device.adapter_info().backend == wgpu::Backend::Gl
+}
+
+/// The sheets a host paints the ground with ([`crate::GroundPaint`]): one
+/// array texture, bound only where the stage has a unit left for it once
+/// the sun's maps have theirs ([`paint_unit`]).
+pub const PAINT_TEXTURES: u32 = 1;
+
+/// [`shadow_unit`], for the sheets a host paints the ground with: whether a
+/// unit is left past the sun's maps'.
+pub fn paint_unit(max_sampled_textures_per_stage: u32, imagery_slots: u32) -> bool {
+    let left = max_sampled_textures_per_stage.saturating_sub(PAINT_TEXTURES);
+    shadow_unit(left, imagery_slots)
+}
+
+/// Where group 0 holds the paint's place on the globe (a uniform), then its
+/// sheets at the next binding.
+pub(crate) const PAINT_BINDING: u32 = 6;
+
+/// Where group 0 holds the sun's views (a uniform), then their maps at the next
+/// binding and the comparison sampler at the one after.
+pub(crate) const SUN_MAP_BINDING: u32 = 2;
+
+/// The one map a sun pass draws, in that pass's own group (`shader.wgsl`,
+/// `sun_pass`).
+pub(crate) const SUN_PASS_BINDING: u32 = 5;
 
 /// An imagery texture on the GPU, held by every tile that drapes it.
 ///
@@ -237,6 +321,8 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub(crate) view_bgl: wgpu::BindGroupLayout,
+    /// Group 0 of the pass that draws the sun's map: the sun's view alone.
+    pub(crate) sun_bgl: wgpu::BindGroupLayout,
     pub(crate) tile_bgl: wgpu::BindGroupLayout,
     pub(crate) material_bgl: wgpu::BindGroupLayout,
     /// A point cloud's own uniform: its spacing (`crate::points`).
@@ -268,6 +354,15 @@ pub struct GpuContext {
     /// loader is allowed to ask for — reads it from here rather than agreeing
     /// with a constant.
     pub imagery_slots: u32,
+    /// Whether the ground's fragment stage binds the sun's map: only where
+    /// a unit is left once the imagery has all of its slots
+    /// ([`shadow_unit`]). Without it the ground is built with no shadow
+    /// binding at all and draws no cast shadow
+    /// ([`crate::TileRenderer::shadows_available`]).
+    pub(crate) shadow_unit: bool,
+    /// Whether its stage has one more for a host's paint ([`paint_unit`]):
+    /// without it the ground is built with no paint to read.
+    pub(crate) paint_unit: bool,
     /// Whether renderers hold ground pipelines without the sea's code. See
     /// [`Self::with_ground_without_sea`].
     pub(crate) ground_without_sea: bool,
@@ -340,14 +435,15 @@ impl GpuContext {
     /// of another width than the shader reads.
     pub fn with_slot_ceiling(device: wgpu::Device, queue: wgpu::Queue, ceiling: u32) -> Self {
         // The physical atmosphere's tables share the ground's fragment
-        // stage with the imagery.
+        // stage with the imagery. The sun's map takes a unit only where one
+        // is left over: never one of the imagery's.
+        let units = device.limits().max_sampled_textures_per_shader_stage;
         let imagery_slots = tuile_core::raster::imagery_slots_capped(
-            device
-                .limits()
-                .max_sampled_textures_per_shader_stage
-                .saturating_sub(tuile_atmosphere::gpu::GROUND_TEXTURES),
+            units.saturating_sub(tuile_atmosphere::gpu::GROUND_TEXTURES),
             ceiling,
         );
+        let shadow_unit = shadow_unit(units, imagery_slots);
+        let paint_unit = paint_unit(units, imagery_slots);
         let uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -358,10 +454,60 @@ impl GpuContext {
             },
             count: None,
         };
-        // 0 the view, 1 the sea the frame states.
+        // 0 the view, 1 the sea the frame states, 2 the sun's views, and,
+        // where the stage has a unit for them, 3 their maps and 4 the
+        // comparison they are read through (`shader.wgsl`).
+        let mut view_entries = vec![
+            uniform_entry(0),
+            uniform_entry(1),
+            uniform_entry(SUN_MAP_BINDING),
+        ];
+        if shadow_unit {
+            view_entries.extend([
+                wgpu::BindGroupLayoutEntry {
+                    binding: SUN_MAP_BINDING + 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: SUN_MAP_BINDING + 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ]);
+        }
+        // 6 the place of a host's paint and 7 its sheets, where the stage
+        // has a unit left.
+        if paint_unit {
+            view_entries.extend([
+                uniform_entry(PAINT_BINDING),
+                wgpu::BindGroupLayoutEntry {
+                    binding: PAINT_BINDING + 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ]);
+        }
         let view_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tuile view"),
-            entries: &[uniform_entry(0), uniform_entry(1)],
+            entries: &view_entries,
+        });
+        // The sun's view alone, for the pass that draws its map: that pass
+        // cannot bind the maps it is drawing into.
+        let sun_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tuile sun"),
+            entries: &[uniform_entry(SUN_PASS_BINDING)],
         });
         let tile_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tuile tile"),
@@ -419,7 +565,7 @@ impl GpuContext {
             // over a plain. The film's albedo sampler takes 16 already
             // (`tuile-film-gpu`), and the two pictures are compared. A device
             // without anisotropic filtering filters as before.
-            anisotropy_clamp: 16,
+            anisotropy_clamp: ANISOTROPY,
             ..Default::default()
         });
         let white = device.create_texture_with_data(
@@ -493,6 +639,7 @@ impl GpuContext {
             device,
             queue,
             view_bgl,
+            sun_bgl,
             tile_bgl,
             material_bgl,
             points_bgl,
@@ -504,6 +651,8 @@ impl GpuContext {
             sea_derive,
             imagery: Mutex::new(ImageryTextures::default()),
             imagery_slots,
+            shadow_unit,
+            paint_unit,
             ground_without_sea: false,
             ground_without_atmosphere: false,
             imagery_plan: ImageryPlan::RGBA8,
@@ -904,11 +1053,12 @@ pub fn switchable_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ground_paint::PaintSheets;
 
     /// The assembled source for a given budget, which is what the backend
     /// actually compiles.
     fn ground(slots: u32) -> String {
-        crate::renderer::ground_wgsl(slots, true, true)
+        crate::renderer::ground_wgsl(slots, true, SunMaps::Read, PaintSheets::Bound)
     }
 
     /// **The ground without the sea is the ground, but for `sea_here`
@@ -917,7 +1067,12 @@ mod tests {
     #[test]
     fn the_ground_without_the_sea_differs_by_one_line() {
         let wet = ground(tuile_core::raster::MIN_IMAGERY_SLOTS);
-        let dry = crate::renderer::ground_wgsl(tuile_core::raster::MIN_IMAGERY_SLOTS, false, true);
+        let dry = crate::renderer::ground_wgsl(
+            tuile_core::raster::MIN_IMAGERY_SLOTS,
+            false,
+            SunMaps::Read,
+            PaintSheets::Bound,
+        );
         let differing: Vec<(&str, &str)> = wet
             .lines()
             .zip(dry.lines())
@@ -933,17 +1088,19 @@ mod tests {
     }
 
     /// **The ground without the atmosphere never asks whether there is one**,
-    /// still compiles, and with it the ground is untouched.
+    /// however the shader comes to ask it, and is still a valid module.
     #[test]
-    fn the_ground_without_the_atmosphere_answers_its_three_tests_with_no() {
-        const ASKED: &str = "if (atmosphere.shape.w != 0.0)";
-        let slots = tuile_core::raster::MIN_IMAGERY_SLOTS;
+    fn the_ground_without_the_atmosphere_does_not_ask_for_one() {
         for with_sea in [true, false] {
-            let lit = crate::renderer::ground_wgsl(slots, with_sea, true);
-            let airless = crate::renderer::ground_wgsl(slots, with_sea, false);
-            assert_eq!(lit.matches(ASKED).count(), 3);
-            assert!(!airless.contains("atmosphere.shape.w != 0.0"));
-            assert_eq!(airless, lit.replace(ASKED, "if (false)"));
+            let lit = crate::renderer::ground_wgsl(
+                tuile_core::raster::MIN_IMAGERY_SLOTS,
+                with_sea,
+                SunMaps::Read,
+                PaintSheets::Bound,
+            );
+            assert!(lit.contains("atmosphere.shape.w"));
+            let airless = crate::renderer::without_atmosphere(lit);
+            assert!(!airless.contains("atmosphere.shape.w"));
             let module = naga::front::wgsl::parse_str(&airless).expect("WGSL");
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),

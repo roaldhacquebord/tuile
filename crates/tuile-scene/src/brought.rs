@@ -66,20 +66,7 @@ impl Interface {
     }
 }
 
-/// The type of a module's parameter: the language's value types (section
-/// 4, "Values").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "types", derive(specta::Type))]
-#[serde(rename_all = "lowercase")]
-pub enum ParamType {
-    Number,
-    Angle,
-    Point,
-    Pose,
-    Colour,
-    Text,
-    Bool,
-}
+pub use tuile_extension::ParamType;
 
 /// Where a module's bytes come from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -216,6 +203,14 @@ pub(crate) fn check_declaration(
                     },
                 )
             }
+            (ParamType::Data, _) => {
+                return refuse(
+                    &at,
+                    ErrorKind::NotInThisVersion {
+                        what: "an argument that is data, outside a camera's module".to_owned(),
+                    },
+                )
+            }
         }
     }
     Ok(())
@@ -317,6 +312,28 @@ impl Colour {
             }
         }
         Ok(())
+    }
+
+    /// Linear red, green, blue and alpha, not premultiplied: a hex string
+    /// through sRGB's own curve (IEC 61966-2-1), opaque.
+    pub fn linear(&self) -> [f64; 4] {
+        match self {
+            Colour::Linear(linear) => *linear,
+            Colour::Hex(text) => {
+                let channel = |i: usize| {
+                    let s = text
+                        .get(1 + 2 * i..3 + 2 * i)
+                        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                        .map_or(0.0, |byte| f64::from(byte) / 255.0);
+                    if s <= 0.040_45 {
+                        s / 12.92
+                    } else {
+                        libm::pow((s + 0.055) / 1.055, 2.4)
+                    }
+                };
+                [channel(0), channel(1), channel(2), 1.0]
+            }
+        }
     }
 }
 

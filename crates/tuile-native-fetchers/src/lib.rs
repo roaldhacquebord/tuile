@@ -11,14 +11,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use foyer::{
-    BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
-    PsyncIoEngineConfig,
+    BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCacheBuilder, PsyncIoEngineConfig,
 };
 use http_cache::FoyerManager;
 use http_cache_reqwest::{Cache, CacheMode, HttpCache, HttpCacheOptions};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use tuile_cesium_ion::{HttpResponse, IonError, IonHttp};
 use tuile_core::fetch::{is_retryable_status, Credential, FetchError, Fetched, TileFetcher};
+use tuile_storage_foyer::{ByteCache, CacheRuntime, KeptCache};
 use url::Url;
 
 /// Host whose responses carry short-lived ion tokens — never cache them.
@@ -408,6 +408,9 @@ impl TransportConfig {
 pub struct NativeHttp {
     client: ClientWithMiddleware,
     retry: RetryConfig,
+    /// The cache the client reads, on a runtime of its own: the host may let
+    /// go of its runtime before the last clone of the transport.
+    cache: std::sync::Arc<KeptCache>,
 }
 
 impl NativeHttp {
@@ -453,14 +456,26 @@ impl NativeHttp {
             .with(Cache(HttpCache {
                 // Immutable tiles: store regardless of headers (offline reuse).
                 mode: CacheMode::ForceCache,
-                manager: FoyerManager::new(cache),
+                manager: FoyerManager::new(ByteCache::clone(&cache)),
                 options: HttpCacheOptions::default(),
             }))
             .build();
         Ok(Self {
             client,
             retry: cfg.retry,
+            cache,
         })
+    }
+
+    /// Writes the cache down and closes it, for every clone: later requests
+    /// go to the origin. Awaited, what was fetched is there for the next
+    /// transport opened on the same directory; a transport merely dropped does
+    /// the same in the background, and a process that ends first loses it.
+    pub async fn close(&self) -> Result<(), NativeFetchError> {
+        self.cache
+            .close()
+            .await
+            .map_err(|e| NativeFetchError(e.to_string()))
     }
 
     /// One GET through the middleware (pool + cache). Token-bearing endpoint
@@ -591,6 +606,14 @@ impl TileFetcher for NativeHttp {
     async fn fetch_cacheable(&self, url: &Url) -> Result<Fetched<Bytes>, FetchError> {
         self.fetch_tile(url, None).await
     }
+
+    async fn fetch_range(
+        &self,
+        url: &Url,
+        range: std::ops::Range<u64>,
+    ) -> Result<Bytes, FetchError> {
+        self.fetch_part(url, None, range).await
+    }
 }
 
 /// A [`NativeHttp`] that sends a [`Credential`] with every tile it asks
@@ -628,6 +651,71 @@ impl TileFetcher for CredentialedHttp {
 
     async fn fetch_cacheable(&self, url: &Url) -> Result<Fetched<Bytes>, FetchError> {
         self.http.fetch_tile(url, Some(&self.credential)).await
+    }
+
+    async fn fetch_range(
+        &self,
+        url: &Url,
+        range: std::ops::Range<u64>,
+    ) -> Result<Bytes, FetchError> {
+        self.http
+            .fetch_part(url, Some(&self.credential), range)
+            .await
+    }
+}
+
+impl NativeHttp {
+    /// The bytes `range` of the file at `url`, asked with a `Range`
+    /// header, past the HTTP cache (a part is not the file the cache would
+    /// hold), retried as a tile is. A server that answers the whole file
+    /// instead of the part is refused before its body is read: a file read
+    /// by parts may be gigabytes.
+    async fn fetch_part(
+        &self,
+        url: &Url,
+        credential: Option<&Credential>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Bytes, FetchError> {
+        let io = |message: String| FetchError::Io {
+            url: url.clone(),
+            message,
+        };
+        let mut attempt = 1;
+        let response = loop {
+            let mut req = self
+                .client
+                .get(url.clone())
+                .header(
+                    reqwest::header::RANGE,
+                    tuile_core::fetch::range_header(&range),
+                )
+                .with_extension(CacheMode::NoStore);
+            if let Some(credential) = credential {
+                req = req.header(credential.header(), credential.expose());
+            }
+            let outcome = req.send().await;
+            let retry = match &outcome {
+                Ok(r) => is_retryable_status(r.status().as_u16()),
+                Err(e) => is_retryable_transport(e),
+            };
+            let last = self.retry.attempts.is_some_and(|max| attempt >= max);
+            if !retry || last {
+                break outcome.map_err(|e| io(e.to_string()))?;
+            }
+            tokio::time::sleep(self.retry.backoff(attempt, spread_of(url))).await;
+            attempt += 1;
+        };
+        match response.status().as_u16() {
+            206 => response.bytes().await.map_err(|e| io(e.to_string())),
+            404 => Err(FetchError::NotFound(url.clone())),
+            200 => Err(io(
+                "the server answered the whole file, not the part asked".into()
+            )),
+            status => Err(FetchError::Status {
+                status,
+                url: url.clone(),
+            }),
+        }
     }
 }
 
@@ -915,22 +1003,25 @@ fn max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// Assembles the foyer hybrid cache: a payload-weighed, bounded memory tier in
 /// front of a persistent on-disk block store.
-async fn build_cache(cfg: &CacheConfig) -> Result<HybridCache<String, Vec<u8>>, NativeFetchError> {
+async fn build_cache(cfg: &CacheConfig) -> Result<std::sync::Arc<KeptCache>, NativeFetchError> {
     std::fs::create_dir_all(&cfg.dir).map_err(|e| NativeFetchError(e.to_string()))?;
     let device = FsDeviceBuilder::new(&cfg.dir)
         .with_capacity(cfg.disk_bytes)
         .build()
         .map_err(|e| NativeFetchError(e.to_string()))?;
-    HybridCacheBuilder::new()
+    let runtime = CacheRuntime::like_the_hosts().map_err(|e| NativeFetchError(e.to_string()))?;
+    let cache = HybridCacheBuilder::new()
         .memory(cfg.memory_bytes)
         // Capacity is in bytes: weigh each entry by its payload length.
         .with_weighter(|_k: &String, v: &Vec<u8>| v.len())
         .storage()
         .with_io_engine_config(PsyncIoEngineConfig::new())
         .with_engine_config(BlockEngineConfig::new(device))
+        .with_spawner(runtime.spawner())
         .build()
         .await
-        .map_err(|e| NativeFetchError(e.to_string()))
+        .map_err(|e| NativeFetchError(e.to_string()))?;
+    Ok(std::sync::Arc::new(runtime.keep(cache)))
 }
 
 #[cfg(test)]
@@ -1337,6 +1428,42 @@ mod tests {
         assert_eq!(hits(), 3, "the fresh ones left nothing in the cache");
         IonHttp::get(&http, &root, None).await.expect("cached");
         assert_eq!(hits(), 3, "the ordinary one was kept");
+    }
+
+    /// **A transport outlives the runtime it was opened on**: that runtime
+    /// dropped first, as an application on its way out does, the cache still
+    /// closes and still writes down what was fetched.
+    #[test]
+    fn a_cache_is_written_down_after_the_hosts_runtime_is_gone() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = || {
+            TransportConfig::over(CacheConfig {
+                dir: dir.path().to_path_buf(),
+                memory_bytes: 16 << 20,
+                disk_bytes: 64 << 20,
+            })
+        };
+        let runtime = || tokio::runtime::Runtime::new().expect("a runtime");
+        let (host, after) = (runtime(), runtime());
+        let (base, served) = after.block_on(origin());
+        let url = base.join("layer.json").expect("url");
+        let hits = || served.load(std::sync::atomic::Ordering::SeqCst);
+
+        let http = host.block_on(NativeHttp::with_transport(config()));
+        let http = http.expect("transport");
+        host.block_on(IonHttp::get(&http, &url, None))
+            .expect("fetched");
+        assert_eq!(hits(), 1);
+        drop(host);
+        after.block_on(http.close()).expect("closed");
+        drop(http);
+
+        let next = after.block_on(NativeHttp::with_transport(config()));
+        let next = next.expect("transport");
+        after
+            .block_on(IonHttp::get(&next, &url, None))
+            .expect("cached");
+        assert_eq!(hits(), 1, "answered from the disk");
     }
 
     #[test]

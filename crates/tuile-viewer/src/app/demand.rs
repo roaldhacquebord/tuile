@@ -43,9 +43,12 @@ pub(super) struct Busy {
     pub touching: bool,
     /// The loading indicator is on screen, and turning.
     pub indicator: bool,
-    /// Something the host states moves on a clock of its own — a sea — and
-    /// the picture changes with no camera or tile doing anything.
+    /// Something moves on a clock of its own — a sea, a host's or the
+    /// viewer's — and the picture changes with no camera or tile doing
+    /// anything.
     pub animating: bool,
+    /// The scene's look is still changing the exposure.
+    pub exposing: bool,
     /// Tiles reached the GPU this frame.
     pub uploaded: usize,
     /// Tiles decoded and waiting for a frame's upload budget.
@@ -60,20 +63,40 @@ pub(super) struct Busy {
     pub loading: bool,
     /// A recording that keeps a picture of every frame.
     pub recording: bool,
+    /// Grounded shapes left to place on the ground already drawn: a
+    /// change spread over several frames by their share of vertices, each
+    /// frame the next part of it.
+    pub placing: bool,
+    /// A host's colours for the ground on their way to the GPU, a part a
+    /// frame.
+    pub laying: bool,
 }
 
 impl Busy {
+    /// Whether the sea is all that moves: nothing the person does, nothing
+    /// that loads or settles.
+    pub(super) fn only_animating(&self) -> bool {
+        let still = Self {
+            animating: false,
+            ..*self
+        };
+        self.animating && !still.any()
+    }
+
     fn any(&self) -> bool {
         self.moving
             || self.touching
             || self.indicator
             || self.animating
+            || self.exposing
             || self.uploaded > 0
             || self.pending_uploads > 0
             || self.sliding > 0
             || self.fading > 0
             || self.loading
             || self.recording
+            || self.placing
+            || self.laying
     }
 }
 
@@ -178,12 +201,31 @@ pub(super) struct Settings {
     pub overlays: u64,
     /// The host's shapes in the world, as last set or rebased.
     pub shapes: u64,
+    /// The colours a host lays over the ground.
+    pub paint: Option<Paint>,
+    /// The shadows a host asks for.
+    pub shadows: Option<tuile_wgpu::Shadows>,
     /// The air and its light, as the host and the checkbox leave them.
     pub atmosphere: tuile_wgpu::Atmosphere,
     pub air: tuile_atmosphere::AerialAir,
     pub air_shown: bool,
+    /// The sea, a host's or the viewer's own: another time, anchor or state
+    /// is another picture.
+    pub sea: Option<tuile_sea::SeaField>,
     /// The diagnostic view, the labels forced and the wireframe.
     pub view: (usize, bool, bool),
+}
+
+/// A host's colours over the ground, as a picture depends on them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Paint {
+    pub strength: [f32; tuile_wgpu::PAINT_SHEETS],
+    pub bounds: [f64; 4],
+    /// Which sheets, by their address.
+    pub sheets: usize,
+    /// Whether they are still on their way: once they are there, the
+    /// picture is another.
+    pub laying: bool,
 }
 
 /// What one picture is drawn from.
@@ -263,9 +305,26 @@ pub(super) const VIEW_HEARTBEAT: Duration = Duration::from_secs(1);
 pub(super) struct ViewSends {
     sent: Vec<tuile_core::traversal::ViewState>,
     at: Option<Instant>,
+    /// The generation the present views were first sent as.
+    asked: u64,
 }
 
 impl ViewSends {
+    /// Whether `views` are others than the last sent.
+    pub(super) fn moved(&self, views: &[tuile_core::traversal::ViewState]) -> bool {
+        views.len() != self.sent.len() || views.iter().zip(&self.sent).any(|(a, b)| !a.same_as(b))
+    }
+
+    /// The present views went out as `generation`.
+    pub(super) fn asked_as(&mut self, generation: u64) {
+        self.asked = generation;
+    }
+
+    /// Whether a selection made for `generation` answers the present views.
+    pub(super) fn answered_by(&self, generation: u64) -> bool {
+        generation >= self.asked
+    }
+
     /// Whether `views` go to the server this turn: when they moved, while
     /// anything loads — its steps are then as many as before — and once a
     /// [`VIEW_HEARTBEAT`] otherwise.
@@ -294,6 +353,45 @@ impl ViewSends {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(x: f64) -> tuile_core::traversal::ViewState {
+        tuile_core::traversal::ViewState::perspective(
+            glam::DVec3::new(x, 0.0, 1_000.0),
+            glam::DVec3::NEG_Z,
+            glam::DVec3::Y,
+            glam::DVec2::new(800.0, 600.0),
+            std::f64::consts::FRAC_PI_3,
+        )
+    }
+
+    /// A page's `picture` says `answered` only of a selection made for the
+    /// views on screen: one made for views the camera has since left does
+    /// not answer them, however late it lands, and a view that stays put
+    /// keeps being answered by every later one.
+    #[test]
+    fn a_picture_is_answered_by_a_selection_for_its_own_views() {
+        let now = Instant::now();
+        let mut sends = ViewSends::default();
+        let here = [view(0.0)];
+        assert!(sends.moved(&here));
+        // The views go out as generation 4.
+        sends.asked_as(4);
+        sends.sent(&here, now);
+        assert!(!sends.answered_by(3), "a selection for earlier views");
+        assert!(sends.answered_by(4));
+        // The same views again: no move, still answered by later ones.
+        assert!(!sends.moved(&here));
+        assert!(sends.answered_by(7));
+        // The camera moves: views out as generation 9.
+        let there = [view(50.0)];
+        assert!(sends.moved(&there));
+        sends.asked_as(9);
+        sends.sent(&there, now);
+        assert!(!sends.answered_by(8), "what was chosen before the move");
+        assert!(sends.answered_by(9));
+        // Two eyes for one: a change of views too.
+        assert!(sends.moved(&[view(50.0), view(51.0)]));
+    }
 
     /// A launch gets full rate for its first seconds, then fifteen frames a
     /// second for as long as it hangs; a running session is never held back.
@@ -367,6 +465,10 @@ mod tests {
                 recording: true,
                 ..Busy::default()
             },
+            Busy {
+                placing: true,
+                ..Busy::default()
+            },
         ] {
             let mut d = Demand::default();
             d.saw(t0, Busy::default());
@@ -409,12 +511,80 @@ mod tests {
                 content: 7,
                 overlays: 3,
                 shapes: 0,
+                paint: None,
+                shadows: None,
                 atmosphere,
                 air: tuile_atmosphere::AirTuning::default().viewer,
                 air_shown: true,
+                sea: None,
                 view: (0, false, false),
             },
         }
+    }
+
+    /// The sea alone moving is told apart from everything else that is busy.
+    #[test]
+    fn waves_alone_are_told_apart_from_the_rest() {
+        let waves = Busy {
+            animating: true,
+            ..Busy::default()
+        };
+        assert!(waves.only_animating());
+        assert!(!Busy::default().only_animating());
+        assert!(!Busy {
+            moving: true,
+            ..waves
+        }
+        .only_animating());
+        assert!(!Busy {
+            uploaded: 1,
+            ..waves
+        }
+        .only_animating());
+    }
+
+    /// A sea on, moved on and taken off is each another picture; the same
+    /// sea, over a still view, is not.
+    #[test]
+    fn a_sea_that_moves_draws_a_frame_and_a_still_one_does_not() {
+        let mut repaint = Repaint::default();
+        let mut now = picture();
+        repaint.shown(now.clone());
+        let mut sea = tuile_sea::SeaField::at(camera().position);
+        for _ in 0..3 {
+            sea.time += 0.016;
+            now.settings.sea = Some(sea);
+            assert!(repaint.due(&now), "the waves moved");
+            repaint.shown(now.clone());
+            assert!(!repaint.due(&now), "and now they are at rest");
+        }
+        now.settings.sea = None;
+        assert!(repaint.due(&now), "the imagery is back");
+    }
+
+    fn sheets_on_their_way() -> Paint {
+        Paint {
+            strength: [0.5, 0.0, 0.0, 0.0],
+            bounds: [0.0; 4],
+            sheets: 1,
+            laying: true,
+        }
+    }
+
+    /// A host's sheets laid over several frames are drawn once they are
+    /// there, under a camera that has not moved.
+    #[test]
+    fn sheets_that_have_arrived_are_drawn() {
+        let mut repaint = Repaint::default();
+        let mut now = picture();
+        now.settings.paint = Some(sheets_on_their_way());
+        repaint.shown(now.clone());
+        assert!(!repaint.due(&now));
+        now.settings.paint = Some(Paint {
+            laying: false,
+            ..sheets_on_their_way()
+        });
+        assert!(repaint.due(&now));
     }
 
     /// A still view is drawn once and then not again: the same picture,
@@ -468,6 +638,14 @@ mod tests {
             ("a tile landed", Box::new(|p| p.settings.content += 1)),
             ("a control lit", Box::new(|p| p.settings.overlays += 1)),
             ("a host's shape", Box::new(|p| p.settings.shapes += 1)),
+            (
+                "a host's shadows",
+                Box::new(|p| p.settings.shadows = Some(tuile_wgpu::Shadows::default())),
+            ),
+            (
+                "a host's colour over the ground",
+                Box::new(|p| p.settings.paint = Some(sheets_on_their_way())),
+            ),
             (
                 "the air switched off",
                 Box::new(|p| p.settings.air_shown = false),

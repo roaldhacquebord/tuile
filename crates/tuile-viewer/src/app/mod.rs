@@ -13,12 +13,14 @@ mod budget_window;
 #[cfg_attr(not(feature = "control"), allow(dead_code))]
 pub(crate) mod capture;
 mod command;
+mod compensation;
 mod compression;
 mod credits;
 mod demand;
 #[cfg(feature = "offscreen")]
 #[cfg_attr(not(feature = "control"), allow(dead_code))]
 mod driven;
+mod extensions;
 mod eyes;
 mod flight;
 mod frame;
@@ -27,6 +29,7 @@ mod imagery;
 #[cfg(not(target_arch = "wasm32"))]
 mod importing;
 mod input;
+mod landing;
 mod lifecycle;
 mod loading;
 mod messages;
@@ -34,13 +37,14 @@ mod messages;
 #[cfg_attr(not(feature = "control"), allow(dead_code))]
 pub(crate) mod offscreen;
 mod pacing;
-#[cfg(not(target_arch = "wasm32"))]
 mod pictures;
 pub(crate) mod playback;
 mod predicting;
 mod readout;
+mod scene_play;
 mod screen;
 mod script;
+mod settings_page;
 mod setup;
 mod shutter;
 pub(crate) use compression::compression_name;
@@ -52,6 +56,7 @@ mod tile_labels;
 mod tilesets;
 mod touch;
 mod warmup;
+mod waves;
 
 pub(crate) use eyes::Rig;
 #[cfg(feature = "offscreen")]
@@ -102,6 +107,12 @@ pub struct ViewerConfig {
     /// default, on a desktop as the `TUILE_AIR_*` tuning values say
     /// ([`tuile_atmosphere::tuning`]).
     pub air: tuile_atmosphere::AirTuning,
+    /// The look's compensation where a scene changes it as the film goes
+    /// ([`crate::scene::Air::compensation_ev`]).
+    pub compensation_ev: Option<tuile_scene::Expr<f64>>,
+    /// The scene played, when it moves ([`crate::scene::Played`]): each
+    /// frame drawn at its own second of picture.
+    pub played: Option<crate::scene::Played>,
     /// The level held in memory for the session, if any.
     pub pinned_level: Option<u32>,
     /// How hard the session may push the machine.
@@ -114,6 +125,10 @@ pub struct ViewerConfig {
     pub(crate) window: winit::window::WindowAttributes,
     /// Whether the on-screen controls are drawn and take the pointer first.
     pub(crate) controls: bool,
+    /// Whether those controls have their atmosphere checkbox.
+    pub(crate) air_toggle: bool,
+    /// Whether the small corner indicator is drawn while the view refines.
+    pub(crate) refining_indicator: bool,
     /// The graphics backends to choose from; `None` is the platform's own
     /// choice. A page may force WebGL2, say, to test it.
     pub(crate) backends: Option<wgpu::Backends>,
@@ -129,6 +144,10 @@ pub struct ViewerConfig {
     /// asked (`--lighting`, a page's option, the phone's settings page, the
     /// menu's last choice) — see `crate::lighting`. A headless run is lit.
     pub(crate) lighting: crate::lighting::Lighting,
+    /// The procedural sea: the person's choice, off unless they asked
+    /// (`--sea`, a page's option, the phone's settings page, the
+    /// menu's last choice) — see `crate::sea`. None in a headless run.
+    pub(crate) sea: crate::sea::Sea,
     /// Where the session is recorded (`--record`): the camera and, frame by
     /// frame, what the picture was drawn under — see `tuile_tape::session`.
     /// `TUILE_RECORD` says the same where there is no command line.
@@ -139,18 +158,24 @@ pub struct ViewerConfig {
     /// Those on at the start: what the session was started with, else the
     /// last session's choice. The launch opens these.
     pub(crate) tilesets_on: Vec<i64>,
-    /// How finely each tileset is refined, by asset: what a scene says
-    /// (`crate::scene`); 1 for the rest.
-    pub(crate) tileset_detail: Vec<(i64, f64)>,
+    /// How each tileset joins the scene, by asset: what a scene says
+    /// (`crate::scene`); the default for the rest.
+    pub(crate) tileset_fit: Vec<(i64, crate::scene::TilesetFit)>,
     /// What the tilesets state of the filter on a surface whose material
     /// carries its light (`--tileset-filter`, a page's `tilesetFilter`):
     /// each number the law's unless stated — the film's filter, the same
     /// numbers ([`tuile_atmosphere::baked`]).
     pub(crate) tileset_filter: tuile_atmosphere::baked::BakedFilter,
+    /// How the imagery of a steep face is read (`--steep-faces`, a page's
+    /// `steepFaces`): [`tuile_wgpu::SteepFaces`]'s own numbers unless stated.
+    pub(crate) steep_faces: tuile_wgpu::SteepFaces,
     /// Whether a switch — a tileset, the imagery compression — is kept for
     /// the next session; not by a headless run, which must leave the
     /// person's choice alone.
     pub(crate) keeps_choices: bool,
+    /// The application host's passes over the picture
+    /// ([`crate::ViewerHost::extensions`]); a frame host's follow them.
+    pub(crate) extensions: Vec<tuile_extension::Used>,
 }
 
 /// Where the on-screen controls live: the part of the frame not under a
@@ -236,6 +261,8 @@ struct Active {
     safe: (f64, f64, f64, f64),
     /// Where a traced frame is copied before being read back.
     readback: tuile_wgpu::Readback,
+    /// The hosts' passes over the picture, on this device.
+    picture_passes: extensions::OnDevice,
     /// A whole-planet shell, five hundred metres below the ellipsoid, drawn
     /// before the tiles.
     ///
@@ -288,7 +315,7 @@ struct Active {
 /// mesh drawn in another's place (held, standing in) is hatched. The log
 /// line gives the same numbers: how many meshes wear each level, how many
 /// wear less than they asked for, how many the terrain caps.
-pub(crate) const DIAGNOSTICS: [(&str, &str); 8] = [
+pub(crate) const DIAGNOSTICS: [(&str, &str); 9] = [
     ("normal", "the real picture"),
     ("unlit", "imagery only; sun and air off"),
     (
@@ -312,6 +339,10 @@ pub(crate) const DIAGNOSTICS: [(&str, &str); 8] = [
         "sea",
         "the sea texture: grey = land, cyan shallow to blue deep, red = water without a colour",
     ),
+    (
+        "shadows",
+        "the sun's map read: white lit, black shaded, red outside the map, blue no map; faces turned from the sun tinted",
+    ),
 ];
 
 pub struct App {
@@ -322,8 +353,34 @@ pub struct App {
     /// its clock running from the wall's — the instant each frame is lit
     /// for — its lights, its air and its look.
     atmosphere: tuile_wgpu::Atmosphere,
+    /// The exposure a scene opens its shot by.
+    compensation: compensation::Compensation,
+    /// The scene being played, if one is ([`scene_play`]).
+    scene_play: Option<scene_play::ScenePlay>,
     /// The sea a host states ([`crate::HostFrame::sea`]).
     sea: Option<tuile_sea::SeaField>,
+    /// The sea the viewer states itself, while the person has it on and no
+    /// host states one (`crate::sea`).
+    own_sea: Option<crate::sea::OwnSea>,
+    /// What the ground last drawn says of water.
+    water: crate::sea::Water,
+    /// The last frame's picture is out of date for one reason: a sea moves.
+    waves_only: bool,
+    /// The colours a host lays over the ground
+    /// ([`crate::HostFrame::paint`]), and why they are not, when they are
+    /// refused: said once, when it changes.
+    paint: Option<tuile_wgpu::GroundPaint>,
+    paint_refused: Option<String>,
+    /// The shadows a host asks for ([`crate::HostFrame::shadows`]).
+    shadows: Option<tuile_wgpu::Shadows>,
+    /// Why the host's shadows were last not drawn, while they are not: no
+    /// unit for the sun's map on this device, memory short, nothing granted
+    /// by the budget. Logged when it changes.
+    shadows_refused: Option<&'static str>,
+    /// The sun's map the last frame was drawn with, for the status line:
+    /// a texel on the ground, the reach, the sun's height over the eye's
+    /// horizon, in metres, metres and degrees — `None` without shadows.
+    sun_map: Option<(f32, f32, f32)>,
     /// The rate the clock ran at before it was paused: what `P` runs it at
     /// again.
     resume_rate: f64,
@@ -358,6 +415,8 @@ pub struct App {
     tilesets: tilesets::Tilesets,
     /// See [`ViewerConfig::tileset_filter`].
     tileset_filter: tuile_atmosphere::baked::BakedFilter,
+    /// See [`ViewerConfig::steep_faces`].
+    steep_faces: tuile_wgpu::SteepFaces,
     /// The session on its way up; `None` once it has arrived or failed.
     launch: Option<crate::launch::Launch>,
     /// Why the session could not start, once that is known.
@@ -383,6 +442,11 @@ pub struct App {
     frame_reserved: u64,
     /// See [`ViewerConfig::keeps_choices`].
     keeps_choices: bool,
+    /// The hosts' passes over the picture, held to the contract: drawn on
+    /// every device the session gets (`setup`).
+    extensions: tuile_extension::Registry,
+    /// A phone's settings page, as it read when the viewer last left it.
+    page: settings_page::Page,
     /// See [`ViewerConfig::imagery_encode_level`].
     imagery_encode_level: u32,
     /// The loader's imagery plan, once a session is up: told the device's.
@@ -395,11 +459,20 @@ pub struct App {
     repaint: demand::Repaint,
     /// The views last sent to the server (`demand::ViewSends`).
     view_sends: demand::ViewSends,
+    /// How long a selection takes, and the view it lands in.
+    landing: landing::Landing,
+    /// That view, this frame: chosen for beside the present one.
+    lands_in: Option<tuile_camera::GlobeCamera>,
     /// What the 2-D overlays were last made of, as uploaded: see
     /// `upload_the_control`.
     overlays_made_of: Option<u64>,
     /// Moves each time the host's shapes in the world are set or rebased.
     shapes_revision: u64,
+    /// The ground as drawn, on the CPU, that the host's grounded shapes are
+    /// placed on (`ContentPump::drawn_surface`), and the pump's revision it
+    /// was read at: read again only when what is drawn may have changed,
+    /// and only while a grounded shape is set.
+    ground: (tuile_core::surface::Surface, Option<u64>),
     /// Whether the last frame presented a picture: when it did not, nothing
     /// waited for the display, and the next busy turn waits a refresh.
     presented_last: bool,
@@ -456,6 +529,13 @@ pub struct App {
     /// Whether it is drawn at all: a page embedding the globe may bring its
     /// own.
     controls: bool,
+    /// Whether the credits bar is drawn into the frame. A host that writes
+    /// the credits itself beside the picture (`credits_text`) takes it out,
+    /// and the picture keeps the whole frame.
+    credits_bar: bool,
+    /// Whether the small corner indicator is drawn while the view refines: a
+    /// page that says what is loading in its own words leaves it out.
+    refining_indicator: bool,
     /// The request for the current location, from the key press or `--here`
     /// to the frame the system's answer arrives on.
     locator: crate::location::Locator,
@@ -551,6 +631,10 @@ impl App {
             wall,
             config.controller.camera.position,
         );
+        let extensions = extensions::registered(
+            std::mem::take(&mut config.extensions),
+            config.frame_host.as_deref(),
+        );
         let mut app = Self {
             imagery: imagery::Imagery::new(config.layers, config.layer),
             locator,
@@ -580,7 +664,17 @@ impl App {
             instant: atmosphere.instant(wall),
             sun: tuile_atmosphere::Sun::at_unix_seconds(atmosphere.instant(wall)),
             atmosphere,
+            compensation: compensation::Compensation::of(config.compensation_ev),
+            scene_play: scene_play::ScenePlay::of(config.played),
             sea: None,
+            own_sea: None,
+            water: crate::sea::Water::default(),
+            waves_only: false,
+            paint: None,
+            paint_refused: None,
+            shadows: None,
+            shadows_refused: None,
+            sun_map: None,
             air: config.air.viewer,
             active: None,
             session: None,
@@ -591,10 +685,11 @@ impl App {
             tilesets: tilesets::Tilesets::new(
                 &config.tilesets,
                 &config.tilesets_on,
-                &config.tileset_detail,
+                &config.tileset_fit,
                 config.keeps_choices,
             ),
             tileset_filter: config.tileset_filter,
+            steep_faces: config.steep_faces,
             launch: Some(launch),
             failed: None,
             messages: messages::Messages::default(),
@@ -605,8 +700,11 @@ impl App {
             demand: demand::Demand::default(),
             repaint: demand::Repaint::default(),
             view_sends: demand::ViewSends::default(),
+            landing: landing::Landing::default(),
+            lands_in: None,
             overlays_made_of: None,
             shapes_revision: 0,
+            ground: (tuile_core::surface::Surface::default(), None),
             presented_last: false,
             touches: touch::Touches::default(),
             script: script::TouchScript::from_environment(),
@@ -623,6 +721,7 @@ impl App {
             pointer: input::Pointer::default(),
             views: input::Views {
                 lighting: config.lighting,
+                sea: config.sea,
                 ..input::Views::default()
             },
             budget_ask: crate::steer::BudgetAsk::default(),
@@ -640,7 +739,6 @@ impl App {
                 wall,
                 replay: None,
                 settings: config.record.clone(),
-                #[cfg(not(target_arch = "wasm32"))]
                 pictures: None,
                 began: None,
                 pose: None,
@@ -660,7 +758,7 @@ impl App {
                 frames_at_last_log: 0,
                 last_heading: None,
                 last_camera: None,
-                last_stated: None,
+                last_sea: None,
             },
             watch: pacing::Watch {
                 ground: pacing::GroundWatch::default(),
@@ -669,8 +767,10 @@ impl App {
                 silent_passes: 0,
                 last_log: now,
             },
-            nav: NavWidget::new(),
+            nav: NavWidget::new().with_air_toggle(config.air_toggle),
             controls: config.controls,
+            credits_bar: true,
+            refining_indicator: config.refining_indicator,
             occluded: false,
             // Built with the window rather than here: a status item wants the
             // main thread and an event loop already running.
@@ -687,6 +787,8 @@ impl App {
             imagery_compression: config.imagery_compression,
             frame_reserved: 0,
             keeps_choices: config.keeps_choices,
+            extensions,
+            page: settings_page::Page::read(),
             imagery_encode_level: config.imagery_encode_level,
             imagery_plan: None,
             rig: Rig::MONO,
@@ -912,7 +1014,14 @@ impl App {
         let now = web_time::Instant::now();
         self.notice = Some((message.to_owned(), now));
         // Shown on the next turn of the loop, not a quarter of a second on.
-        self.title_at = now - std::time::Duration::from_secs(1);
+        // A browser counts from the page's own start: in its first second
+        // there is no second ago.
+        self.title_at = now
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or(now);
+        // And on the tape, when one is being written: what was said is part
+        // of what the session was.
+        self.note_on_the_tape(message);
     }
 
     /// Ends the session: says why, closes the tape, leaves the view for the
@@ -983,18 +1092,60 @@ impl App {
         self.rig.cameras(&self.controller.camera)
     }
 
+    /// The scale a view's need is counted in: the display's, over the detail
+    /// asked for (`Command::Detail`) — a finer ground is one whose pixels
+    /// count for more.
+    pub(super) fn need_scale(&self) -> f64 {
+        input::need_scale(
+            self.active.as_ref().map_or(1.0, |a| a.scale),
+            self.views.detail,
+        )
+    }
+
     /// Each eye's view, for the traversal: what it is asked to select for.
     fn eye_views(&self) -> Vec<tuile_core::traversal::ViewState> {
         let (width, height) = self.viewport();
         let viewport = glam::DVec2::new(width, height);
         // The display's density: the need is counted in logical pixels
         // (D-L1), so a window moved between displays asks for nothing new.
-        let scale = self.active.as_ref().map_or(1.0, |a| a.scale);
+        let scale = self.need_scale();
         let mut views: Vec<_> = self
             .eyes()
             .iter()
             .map(|eye| eye.view_state(viewport).with_scale(scale))
             .collect();
+        // The first eye as it is drawn: what casts into it is fitted to the
+        // picture, not to the margin a page asks around it.
+        let drawn_first = views.first().copied();
+        // Wider than it is drawn, where a page asks: the picture is of a later
+        // camera than the selection's, and what a fast move brings in from
+        // the side is ground nobody chose.
+        if self.views.margin > 0.0 {
+            for eye in &mut views {
+                *eye = eye.widened_by(self.views.margin);
+            }
+        }
+        // With shadows drawn, the tiles that cast one into the first eye:
+        // the relief between the sun and the ground seen, on screen or
+        // not (`ViewState::casting`), so that the sun's map holds a ridge
+        // above the frame as well as the ground under it. Priced as the
+        // eye prices; drawn, off screen, and into the sun's map.
+        if let (Ok(Some(_)), Some(first)) = (self.shadows_drawn(), drawn_first) {
+            // Over the ground, as the sun's map is fitted (`frame.rs`).
+            let height = self.controller.height_above_ground().max(1.0);
+            views.push(first.casting(tuile_core::traversal::Casting {
+                to_sun: self.sun.direction_ecef,
+                reach: tuile_core::sun_map::casters_reach(height),
+                sweep: Some(tuile_core::sun_map::casters_sweep(height)),
+                priced_at: Some(tuile_core::sun_map::casters_priced_at(height)),
+            }));
+        }
+        // The view the answer will be drawn in, while the camera moves: the
+        // ground that comes in by then is chosen now (`landing`).
+        views.extend(
+            self.lands_in
+                .map(|camera| camera.view_state(viewport).with_scale(scale)),
+        );
         // A host's preload views join the union: traversed, so their tiles
         // are asked for, and never drawn — nothing downstream reads past the
         // eyes. They are added after, so an empty list leaves the selection
@@ -1018,6 +1169,7 @@ impl App {
     pub(crate) fn come_back(&mut self) {
         let steps = self.lifecycle.activate();
         self.carry_out(steps);
+        self.follow_the_settings_page();
         // Back in front: a start-up that failed is tried at once — the
         // person may have just typed a token in the system's settings.
         if let Some(retries) = self.retries.as_mut() {
@@ -1028,6 +1180,7 @@ impl App {
     /// The application is about to leave the front — and on Android, its
     /// surface is being destroyed.
     pub(crate) fn step_away(&mut self) {
+        self.page = settings_page::Page::read();
         let steps = if self.profile.suspend_takes_the_surface {
             self.lifecycle.surface_lost()
         } else {
@@ -1124,6 +1277,32 @@ impl App {
     /// camera, the traversal, picking and the gestures all measure against.
     pub(super) fn viewport(&self) -> (f64, f64) {
         credits::view_of(self.frame_size(), self.credits.height())
+    }
+
+    /// The shadows this frame draws: the host's ([`crate::HostFrame::shadows`])
+    /// at a strength above nothing — `Ok(None)` when it asks for none — or,
+    /// when they cannot be drawn, why: the device's ground stage has no unit
+    /// to spare for the sun's map (WebGL2, the WebGPU baseline), or the
+    /// device is short of memory, when the budget sheds what the ground is
+    /// whole without. Refused shadows are no hole: the ground is lit as
+    /// without them.
+    fn shadows_drawn(&self) -> Result<Option<tuile_wgpu::Shadows>, &'static str> {
+        let Some(shadows) = self.shadows.filter(|shadows| shadows.strength > 0.0) else {
+            return Ok(None);
+        };
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.renderer.shadows_available())
+        {
+            return Err(
+                "this device's ground stage has no texture unit to spare for the sun's map",
+            );
+        }
+        if self.squeezed_at.is_some() {
+            return Err("the device is short of memory");
+        }
+        Ok(Some(shadows))
     }
 
     /// The whole frame, in device pixels, credits bar included.

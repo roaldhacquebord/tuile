@@ -109,6 +109,41 @@ struct LayerDef {
     #[serde(default)]
     expiry_days: Option<u64>,
     content_type: String,
+    #[serde(default)]
+    tile_compression: Packing,
+}
+
+/// How a layer's stored tiles are compressed, as the catalog says it. A tile
+/// is handed out plain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Packing {
+    #[default]
+    None,
+    Gzip,
+    /// Named by the catalog, not unpacked here: such a tile is refused.
+    #[serde(other)]
+    Other,
+}
+
+impl Packing {
+    /// The tile whose bytes in `key` are `stored`.
+    fn unpack(self, key: &str, stored: Vec<u8>) -> Result<Vec<u8>, RepoError> {
+        match self {
+            Self::None => Ok(stored),
+            Self::Gzip => gunzip(&stored).map_err(|e| malformed(key, format!("a gzip tile: {e}"))),
+            Self::Other => Err(malformed(
+                key,
+                "tiles compressed in a way not unpacked here",
+            )),
+        }
+    }
+}
+
+fn gunzip(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(packed).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 struct Layer {
@@ -118,9 +153,18 @@ struct Layer {
     /// After how long an epoch's tiles are no longer served. `None`: never.
     expiry: Option<u64>,
     content_type: String,
+    packing: Packing,
 }
 
 impl Layer {
+    /// The tile whose bytes in `key` are `stored`, as it is answered.
+    fn answer(&self, key: &str, stored: Vec<u8>) -> Result<Tile, RepoError> {
+        Ok(Tile {
+            bytes: self.packing.unpack(key, stored)?,
+            content_type: self.content_type.clone(),
+        })
+    }
+
     fn zone_prefix(&self, level: u8, x: u32, y: u32) -> String {
         if level < self.zone_level {
             return format!("{}/top", self.name);
@@ -234,6 +278,9 @@ pub struct ArchivedTiles {
     /// Zones read from the archives they were pinned to rather than their
     /// manifest ([`Self::read_zone_pinned`]).
     pinned: Mutex<HashMap<String, Arc<Vec<String>>>>,
+    /// Layers held elsewhere than in archives, answered by what holds them
+    /// ([`Self::with_kept`]): the tiles a page's bake downloaded and kept.
+    kept: Option<Arc<dyn TileRepository>>,
 }
 
 /// Leaf directories by archive and offset: see `ArchivedTiles::leaves`.
@@ -376,6 +423,7 @@ impl ArchivedTiles {
                 zone_level: def.zone_level,
                 expiry,
                 content_type: "application/octet-stream".into(),
+                packing: Packing::None,
             });
             layers.push(Layer {
                 name: def.name,
@@ -383,6 +431,7 @@ impl ArchivedTiles {
                 zone_level: def.zone_level,
                 expiry,
                 content_type: def.content_type,
+                packing: def.tile_compression,
             });
         }
         Ok(Self {
@@ -396,6 +445,7 @@ impl ArchivedTiles {
             opening: Arc::default(),
             extracts: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashMap::new()),
+            kept: None,
         })
     }
 
@@ -418,7 +468,24 @@ impl ArchivedTiles {
             opening: self.opening.clone(),
             extracts: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashMap::new()),
+            kept: self.kept.clone(),
         }
+    }
+
+    /// The same store, the layers `kept` names answered by `kept` and not
+    /// by archives: no zone, manifest or archive is read for them. What a
+    /// page's render reads the tiles its bake downloaded through, where no
+    /// store was ever written. A layer of both is `kept`'s.
+    pub fn with_kept(mut self, kept: Arc<dyn TileRepository>) -> Self {
+        self.kept = Some(kept);
+        self
+    }
+
+    /// What answers `layer`, when it is kept rather than archived.
+    fn kept_for(&self, layer: &str) -> Option<&Arc<dyn TileRepository>> {
+        self.kept
+            .as_ref()
+            .filter(|kept| kept.layers().iter().any(|l| l.name == layer))
     }
 
     /// The key prefix of the zone tile `level/x/y` of `layer` lies in.
@@ -662,6 +729,9 @@ impl ArchivedTiles {
         layer: &str,
         tiles: impl IntoIterator<Item = (u8, u32, u32)>,
     ) -> Result<usize, RepoError> {
+        if self.kept_for(layer).is_some() {
+            return Ok(0);
+        }
         let Some(l) = self.layers.iter().find(|l| l.name == layer) else {
             return Err(RepoError::NotFound(format!("layer {layer}")));
         };
@@ -842,11 +912,7 @@ fn parse_directory(key: &str, header: &Header, bytes: Vec<u8>) -> Result<Directo
     let plain = match header.internal_compression() {
         Compression::None => bytes,
         Compression::Gzip => {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
-                .read_to_end(&mut out)
-                .map_err(|e| malformed(key, format!("directory: {e}")))?;
-            out
+            gunzip(&bytes).map_err(|e| malformed(key, format!("directory: {e}")))?
         }
         other => {
             return Err(malformed(
@@ -862,15 +928,20 @@ fn parse_directory(key: &str, header: &Header, bytes: Vec<u8>) -> Result<Directo
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl TileRepository for ArchivedTiles {
     fn layers(&self) -> Vec<LayerInfo> {
-        self.layers
+        let kept = self.kept.as_ref().map(|k| k.layers()).unwrap_or_default();
+        let mut layers: Vec<LayerInfo> = self
+            .layers
             .iter()
+            .filter(|l| !kept.iter().any(|k| k.name == l.name))
             .map(|l| LayerInfo {
                 name: l.name.clone(),
                 grid: l.grid.name().to_string(),
                 max_level: l.grid.max_level(),
                 content_type: l.content_type.clone(),
             })
-            .collect()
+            .collect();
+        layers.extend(kept);
+        layers
     }
 
     async fn tile(
@@ -880,6 +951,9 @@ impl TileRepository for ArchivedTiles {
         x: u32,
         y: u32,
     ) -> Result<Option<Tile>, RepoError> {
+        if let Some(kept) = self.kept_for(layer) {
+            return kept.tile(layer, level, x, y).await;
+        }
         let Some(l) = self.layers.iter().find(|l| l.name == layer) else {
             return Err(RepoError::NotFound(format!("layer {layer}")));
         };
@@ -896,24 +970,17 @@ impl TileRepository for ArchivedTiles {
             .ok()
             .and_then(|e| e.get(&zone).cloned());
         if let Some((objects, key, band)) = extract {
-            return Ok(self
+            return self
                 .read_tile(objects.as_ref(), &key, id + band)
                 .await?
-                .map(|bytes| Tile {
-                    bytes,
-                    content_type: l.content_type.clone(),
-                }));
+                .map(|stored| l.answer(&key, stored))
+                .transpose();
         }
         let pinned = self.pinned.lock().ok().and_then(|p| p.get(&zone).cloned());
         if let Some(archives) = pinned {
             for key in archives.iter() {
                 match self.read_tile(self.archives.as_ref(), key, id).await {
-                    Ok(Some(bytes)) => {
-                        return Ok(Some(Tile {
-                            bytes,
-                            content_type: l.content_type.clone(),
-                        }))
-                    }
+                    Ok(Some(stored)) => return l.answer(key, stored).map(Some),
                     Ok(None) => {}
                     // Gone from every copy: what it held is absent.
                     Err(RepoError::NotFound(_)) => return Ok(None),
@@ -942,12 +1009,7 @@ impl TileRepository for ArchivedTiles {
                     .read_tile(self.archives.as_ref(), &archive.key, id)
                     .await
                 {
-                    Ok(Some(bytes)) => {
-                        return Ok(Some(Tile {
-                            bytes,
-                            content_type: l.content_type.clone(),
-                        }))
-                    }
+                    Ok(Some(stored)) => return l.answer(&archive.key, stored).map(Some),
                     Ok(None) => {}
                     Err(RepoError::NotFound(_)) => gone = true,
                     Err(e) => return Err(e),
@@ -984,6 +1046,7 @@ mod tests {
             zone_level: 10,
             expiry,
             content_type: String::new(),
+            packing: Packing::None,
         };
         let end = epoch_end("202609").expect("epoch");
         assert!(!layer(None).is_expired("202609", end + 10 * SECONDS_PER_DAY));
@@ -1002,6 +1065,7 @@ mod tests {
             zone_level: 10,
             expiry: None,
             content_type: String::new(),
+            packing: Packing::None,
         };
         assert_eq!(layer.zone_prefix(9, 300, 200), "imagery/top");
         assert_eq!(layer.zone_prefix(10, 522, 373), "imagery/zones/z10/522/373");

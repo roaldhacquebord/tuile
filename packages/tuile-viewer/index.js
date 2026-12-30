@@ -9,7 +9,7 @@
 // module starts. This file only normalises the options, places the canvas and
 // the attribution, and turns the wasm module's events into a typed API.
 
-import init, { startViewer } from "./wasm/tuile_viewer.js";
+import init, { prepareScene, startViewer } from "./wasm/tuile_viewer.js";
 
 /** No graphics backend this viewer can draw with: neither WebGPU nor WebGL2. */
 export class UnsupportedError extends Error {
@@ -30,7 +30,16 @@ export class StartError extends Error {
 /** The phone's launch colour, the colour of the ground before any arrives. */
 const LAUNCH_COLOUR = "rgb(23, 38, 61)";
 
-const EVENTS = ["ready", "loading", "error", "viewChanged", "attributionChanged"];
+const EVENTS = [
+  "ready",
+  "loading",
+  "error",
+  "viewChanged",
+  "attributionChanged",
+  "progress",
+  "picture",
+  "recording",
+];
 
 /** The viewer of the moment: one per page, and a new one replaces it. */
 let current = null;
@@ -103,22 +112,34 @@ export async function createViewer(container, options) {
     view: o.view,
     maxAltitude: o.maxAltitude,
     ui: o.ui ?? true,
+    refiningIndicator: o.refiningIndicator ?? true,
     attribution: o.attribution ?? "bottom-right",
     showUnsupportedMessage: o.showUnsupportedMessage ?? true,
     rememberView: o.rememberView ?? true,
     decodeWorkers: o.decodeWorkers,
+    // Left out, the profile's own; above what a tab and the device allow,
+    // held to it (`ready` says).
+    gpuMemoryMib: o.gpuMemoryMib,
+    pictures: o.pictures ?? false,
+    airToggle: o.airToggle ?? true,
     imageryCompression: o.imageryCompression ?? "off",
     imageryEncodeLevel: o.imageryEncodeLevel,
     // Left out, the person's last choice holds, else off: the ground unlit.
     lighting: o.lighting,
+    // The same of the procedural sea: off, the imagery's own water.
+    sea: o.sea,
     time: o.time,
     timeOffset: o.timeOffset,
     timeRate: o.timeRate,
     tilesets: o.tilesets ?? [],
     // Left out, each number is the law's: the film's filter as it is.
     tilesetFilter: o.tilesetFilter,
+    // Left out, the engine's own numbers; `false` reads a cliff as it is.
+    steepFaces: o.steepFaces,
     // Off unless the host names a collector: nothing is sent by default.
     telemetry: o.telemetry ?? undefined,
+    // A scene document, as its text (YAML or JSON) or as a JSON object.
+    scene: o.scene == null || typeof o.scene === "string" ? o.scene : JSON.stringify(o.scene),
   };
 
   const listeners = new Map(EVENTS.map((kind) => [kind, new Set()]));
@@ -150,6 +171,9 @@ export async function createViewer(container, options) {
 
   let handle;
   try {
+    // A scene whose camera is an author's module: the module fetched and
+    // made ready before the viewer starts, as a desktop viewer does.
+    if (normalized.scene != null) await prepareScene(normalized.scene);
     handle = startViewer(canvas, normalized, makeWorker, onEvent);
   } catch (e) {
     if (ownCanvas) canvas.remove();
@@ -251,6 +275,52 @@ class Viewer {
   }
 
   /**
+   * Draws the procedural sea where the terrain says water — `"on"`, or with
+   * its state, `"on,swell=3,wind=240"` — or the imagery's own water,
+   * `"off"` (the default), from now on and for the next session, as the
+   * menu's View › Procedural Sea does.
+   */
+  sea(mode) {
+    this.#live().sea(String(mode));
+  }
+
+  /**
+   * Drapes another of the page's imagery layers (`sources.imagery`), by its
+   * key or its name, from now on, as the menu's View › Imagery does. Each
+   * tile wears its old picture until the new one can be drawn.
+   */
+  imagery(layer) {
+    this.#live().imagery(String(layer));
+  }
+
+  /**
+   * How finely the ground is chosen from now on, against the profile's own
+   * rule: 1 as it is, 2 each tile as from half as far, within [0.25, 4].
+   */
+  detail(times) {
+    this.#live().detail(Number(times));
+  }
+
+  /**
+   * Records the session, or closes the recording. Closed, the recording
+   * comes as a `recording` event: the bytes of an MCAP file in tuile's
+   * session format, for the page to save. It is closed too when it holds
+   * its bound: `boundMib` if given, held to what the page's memory allows,
+   * else that.
+   */
+  record(on, boundMib) {
+    this.#live().record(
+      Boolean(on),
+      boundMib === undefined || boundMib === null ? undefined : Number(boundMib),
+    );
+  }
+
+  /** A few words of the page's onto the recording, on the frame being drawn. */
+  note(text) {
+    this.#live().note(String(text));
+  }
+
+  /**
    * Asks the budget what a `tuile://budget?…` link asks a desktop viewer:
    * `query` is the link's query, read by the same parser with the same
    * bounds — `"in_flight_drape=128"` (the network loads of drapes in
@@ -260,6 +330,16 @@ class Viewer {
    */
   budget(query) {
     this.#live().budget(String(query));
+  }
+
+  /**
+   * Plays, pauses or moves along the scene the viewer opened on, as a
+   * `tuile://scene?…` link does a desktop viewer: `"playing=off"`,
+   * `"at=12.5"`, `"playing=on&at=0"`. A key or a value the link would
+   * refuse throws, and nothing changes.
+   */
+  scene(query) {
+    this.#live().scene(String(query));
   }
 
   /** Releases the GPU, the worker and every listener. The viewer is unusable after. */

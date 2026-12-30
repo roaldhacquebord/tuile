@@ -91,10 +91,12 @@ fn fetch(url: url::Url) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
     runtime.block_on(async move {
         let http = NativeHttp::shared().await.map_err(|e| e.to_string())?;
-        http.fetch(&url)
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| e.to_string())
+        let fetched = http.fetch(&url).await;
+        // Closed before the application opens the same directory.
+        if let Err(why) = http.close().await {
+            tracing::warn!("the HTTP cache did not close: {why}");
+        }
+        fetched.map(|b| b.to_vec()).map_err(|e| e.to_string())
     })
 }
 
@@ -182,16 +184,27 @@ impl ViewerHost for Catalogued {
         self.inner.terrain()
     }
 
-    fn imagery(&self) -> Vec<ImageryChoice> {
-        let mut layers = self.inner.imagery();
-        layers.extend(crate::catalogue::layers(
+    fn surveys(&self) -> Vec<TerrainChoice> {
+        let mut surveys = self.inner.surveys();
+        surveys.extend(crate::catalogue::surveys(
             &self.catalogue,
             &Provided {
                 named: &|name| provided(name, &self.inner.identity()).is_some(),
                 host: host_token(&self.inner.identity()),
             },
         ));
-        layers
+        surveys
+    }
+
+    fn imagery(&self) -> Vec<ImageryChoice> {
+        crate::catalogue::listed(
+            self.inner.imagery(),
+            &self.catalogue,
+            &Provided {
+                named: &|name| provided(name, &self.inner.identity()).is_some(),
+                host: host_token(&self.inner.identity()),
+            },
+        )
     }
 
     fn tilesets(&self) -> Vec<crate::embed::TilesetChoice> {

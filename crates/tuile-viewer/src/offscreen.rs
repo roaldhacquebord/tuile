@@ -26,9 +26,11 @@ use std::time::Duration;
 pub use crate::app::RenderSplit;
 use crate::app::{App, Rig, Turn, ViewerConfig};
 use crate::embed::ViewerHost;
+use crate::menu::handheld::{Line, Section, Shell, Table};
 use crate::steer::{Command, Goto, Request};
 
 pub use crate::lighting::Lighting;
+pub use crate::sea::{Sea, SeaShown};
 pub use tuile_atmosphere::ClockSettings;
 pub use tuile_wgpu::{adapter_summary, AdapterChoice, ImageryCompression};
 
@@ -151,6 +153,8 @@ pub struct OffscreenStart {
     pub adapter: AdapterChoice,
     /// Whether the ground is lit: off unless asked, as in every viewer.
     pub lighting: Lighting,
+    /// The procedural sea: off unless asked, as in every viewer.
+    pub sea: Sea,
     /// The instant the scene is lit for, and how it runs.
     pub clock: ClockSettings,
     pub imagery_compression: ImageryCompression,
@@ -158,6 +162,11 @@ pub struct OffscreenStart {
     pub imagery_encode_level: u32,
     /// The air's tuning.
     pub air: tuile_atmosphere::AirTuning,
+    /// The look's compensation where a scene changes it as the film goes
+    /// ([`crate::scene::Air::compensation_ev`]).
+    pub compensation_ev: Option<tuile_scene::Expr<f64>>,
+    /// The scene played, when it moves ([`crate::scene::Opened::played`]).
+    pub played: Option<crate::scene::Played>,
     /// Whether the on-screen controls (the compass, the zoom buttons) are
     /// drawn into the frame and take the pointer first, as in a window.
     pub controls: bool,
@@ -165,9 +174,9 @@ pub struct OffscreenStart {
     pub tilesets: Vec<crate::embed::TilesetChoice>,
     /// Those switched on at the start, by asset number.
     pub tilesets_on: Vec<i64>,
-    /// How finely each is refined, by asset: a scene's `detail`; 1 for
-    /// the rest.
-    pub tileset_detail: Vec<(i64, f64)>,
+    /// How each joins the scene, by asset: a scene's `detail` and
+    /// `ground`; the default for the rest.
+    pub tileset_fit: Vec<(i64, crate::scene::TilesetFit)>,
 }
 
 impl std::fmt::Debug for OffscreenStart {
@@ -178,6 +187,7 @@ impl std::fmt::Debug for OffscreenStart {
             .field("size", &self.size)
             .field("adapter", &self.adapter)
             .field("lighting", &self.lighting)
+            .field("sea", &self.sea)
             .finish_non_exhaustive()
     }
 }
@@ -216,6 +226,112 @@ impl BudgetSample {
 
 /// The legend of every budget view, for the help.
 pub const BUDGET_LEGEND: [&str; 4] = tuile_ui::budget_text::LEGEND;
+
+pub use crate::embed::{ImageryChoice, TilesetChoice};
+
+/// The entries of the viewers' shared menu over these layers and tilesets,
+/// by section: what macOS, a page and the phones draw their menus from. For
+/// a front end with controls of its own to check itself against.
+pub fn shared_menu(
+    layers: &[ImageryChoice],
+    tilesets: &[TilesetChoice],
+) -> Vec<(&'static str, Vec<String>)> {
+    crate::menu::titles(layers, tilesets)
+}
+
+/// A section of the viewers' shared menu, as a front end without the
+/// system's menus shows it ([`OffscreenViewer::menu`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuSection {
+    pub title: &'static str,
+    pub lines: Vec<MenuLine>,
+}
+
+/// A line of a [`MenuSection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuLine {
+    pub title: String,
+    /// What [`OffscreenViewer::choose`] takes; `None` for a line that says
+    /// something and cannot be chosen.
+    pub id: Option<usize>,
+    /// Whether what it switches is on; `None` for an action.
+    pub checked: Option<bool>,
+}
+
+/// What a chosen line leaves to the front end: what the application would do
+/// with a system it does not have here — a shutter over a window, the
+/// machine's clipboard, a window of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chosen {
+    /// Nothing: the application carries it out on the next turn.
+    Done,
+    /// Save the frame shown.
+    Snapshot,
+    /// Give the person [`OffscreenViewer::link`].
+    CopyLink,
+    /// Ask the person for a link, for [`OffscreenViewer::go_to_link`].
+    PasteLink,
+    /// Show the budget ([`OffscreenViewer::budget`]).
+    Budget,
+}
+
+impl Chosen {
+    /// Who carries `command` out.
+    fn of(command: &Command) -> Self {
+        match command {
+            Command::Snapshot => Self::Snapshot,
+            Command::CopyLink => Self::CopyLink,
+            Command::PasteLink => Self::PasteLink,
+            Command::BudgetWindow(_) => Self::Budget,
+            _ => Self::Done,
+        }
+    }
+}
+
+/// The scene's clock in a few characters: `2026-06-21 19:42 UTC · ×60`.
+fn clock_text(instant: f64, rate: f64) -> String {
+    let at = tuile_atmosphere::clock::format_rfc3339(instant);
+    let minute: String = at.chars().take(16).collect();
+    let pace = match rate {
+        1.0 => String::new(),
+        0.0 => " · paused".to_owned(),
+        rate => format!(" · ×{rate}"),
+    };
+    format!("{} UTC{pace}", minute.replace('T', " "))
+}
+
+fn menu_table(layers: &[ImageryChoice], tilesets: &[TilesetChoice]) -> Table {
+    Table::new(layers, tilesets, Shell::Terminal)
+}
+
+/// The sections as a front end takes them: a separator is a drawing's.
+fn as_sections(sections: Vec<Section>) -> Vec<MenuSection> {
+    let line = |line| match line {
+        Line::Item { title, id, checked } => Some(MenuLine {
+            title,
+            id: Some(id),
+            checked,
+        }),
+        Line::Note { title } => Some(MenuLine {
+            title,
+            id: None,
+            checked: None,
+        }),
+        Line::Separator => None,
+    };
+    let section = |Section { title, lines }| MenuSection {
+        title,
+        lines: lines.into_iter().filter_map(line).collect(),
+    };
+    sections.into_iter().map(section).collect()
+}
+
+/// The menu [`OffscreenViewer::menu`] gives over these layers and tilesets,
+/// with everything at its default: for a front end to check itself against
+/// [`shared_menu`].
+pub fn default_menu(layers: &[ImageryChoice], tilesets: &[TilesetChoice]) -> Vec<MenuSection> {
+    as_sections(menu_table(layers, tilesets).sections(&crate::menu::State::default()))
+}
 
 /// The folder the window's snapshots go into by default (`Pictures/Tuile`
 /// in the home directory): where the terminal saves a capture when it is
@@ -280,6 +396,7 @@ pub fn from_command_line(
         encode_level,
         clock,
         lighting,
+        sea,
         ..
     } = invocation
     else {
@@ -304,6 +421,7 @@ pub fn from_command_line(
             compression,
             encode_level,
             lighting,
+            sea,
             clock,
             scene: taken.opened.clone(),
         },
@@ -333,14 +451,17 @@ pub fn from_command_line(
         scale: 1.0,
         adapter: AdapterChoice::Preferred,
         lighting: scene.lighting,
+        sea: scene.sea,
         clock: scene.clock,
         imagery_compression: scene.compression,
         imagery_encode_level: scene.encode_level,
         air: scene.air,
+        compensation_ev: scene.compensation_ev,
+        played: scene.played,
         controls: false,
         tilesets: taken.offered(Vec::new()),
         tilesets_on: taken.on.clone().unwrap_or_default(),
-        tileset_detail: taken.detail,
+        tileset_fit: taken.fit,
     })))
 }
 
@@ -463,23 +584,30 @@ pub(crate) fn bring_up(bringing: Bringing) -> Result<Brought, Refused> {
         remembers: false,
         clock: start.clock,
         air: start.air,
+        compensation_ev: start.compensation_ev,
+        played: start.played,
         pinned_level,
         profile,
         retries,
         window: winit::window::Window::default_attributes(),
         controls: start.controls,
+        air_toggle: true,
+        refining_indicator: true,
         backends: None,
         imagery_compression: start.imagery_compression,
         imagery_encode_level: start.imagery_encode_level,
         lighting: start.lighting,
+        sea: start.sea,
         record: Default::default(),
         // The run's, and a switch never kept: a run leaves the person's
         // choice alone.
         tilesets: start.tilesets,
         tilesets_on: start.tilesets_on,
-        tileset_detail: start.tileset_detail,
+        tileset_fit: start.tileset_fit,
         tileset_filter: Default::default(),
+        steep_faces: Default::default(),
         keeps_choices: false,
+        extensions: start.host.extensions(),
     };
     let mut app = App::new(config, launch);
     app.speak_through(said);
@@ -865,6 +993,14 @@ impl OffscreenViewer {
         self.app.credits_text()
     }
 
+    /// Whether the credits bar is drawn into the frame (it is, unless
+    /// said). A host that shows [`OffscreenViewer::credits`] itself beside
+    /// the picture takes the bar out, and the picture keeps the whole frame:
+    /// the credits are then the host's to show, always.
+    pub fn draw_credits_bar(&mut self, drawn: bool) {
+        self.app.set_credits_bar(drawn);
+    }
+
     /// The imagery layers the host offers, each as its name and attribution,
     /// in the order the window's `I` goes round them.
     pub fn layers(&self) -> Vec<(String, String)> {
@@ -906,6 +1042,29 @@ impl OffscreenViewer {
         ))
     }
 
+    /// What there is of the procedural sea, for a status line.
+    pub fn sea(&self) -> SeaShown {
+        self.app.sea_shown()
+    }
+
+    /// Switches the procedural sea on or off, whichever it is not: the same
+    /// `view?sea=` link the window's menu and a script send.
+    pub fn switch_sea(&mut self) -> Result<(), String> {
+        let sea = if self.sea() == SeaShown::Off {
+            Sea::ON
+        } else {
+            Sea::OFF
+        };
+        self.apply_link(&format!("{}://view?sea={sea}", crate::steer::scheme()))
+    }
+
+    /// Whether the last turn's picture would change for one reason only, the
+    /// waves moving: nothing the person did, nothing that loads. A front end
+    /// whose link is slow may leave such a frame out.
+    pub fn only_waves_move(&self) -> bool {
+        self.app.waves_only()
+    }
+
     /// Carries out a steering link (`tuile://goto?…`, any action a link can
     /// carry) as the window does, on the next turn: it is the same request
     /// the window's URL handler sends. A link the session cannot do — an
@@ -916,6 +1075,69 @@ impl OffscreenViewer {
         self.requests
             .send(Request::Url(url.to_owned()))
             .map_err(|_| "the session has ended".to_owned())
+    }
+
+    /// The viewers' shared menu, as it stands: every section, its lines and
+    /// their check marks, read from the state last published. Under *Time*,
+    /// first, the scene's clock.
+    pub fn menu(&self) -> Vec<MenuSection> {
+        let now = self.app.published();
+        let mut sections = as_sections(self.table().sections(&now));
+        for section in sections.iter_mut().filter(|s| s.title == "Time") {
+            let line = MenuLine {
+                title: clock_text(now.clock.instant, now.clock.rate),
+                id: None,
+                checked: None,
+            };
+            section.lines.insert(0, line);
+        }
+        sections
+    }
+
+    /// The person chose the line `id` of [`OffscreenViewer::menu`]: the same
+    /// command the window's menu sends, carried out on the next turn, or what
+    /// is left to the caller.
+    pub fn choose(&mut self, id: usize) -> Result<Chosen, String> {
+        let command = self
+            .table()
+            .command(id, &self.app.published())
+            .ok_or_else(|| format!("the menu has no line {id} to choose"))?;
+        let chosen = Chosen::of(&command);
+        if chosen == Chosen::Done {
+            self.requests
+                .send(Request::Do(command))
+                .map_err(|_| "the session has ended".to_owned())?;
+        }
+        Ok(chosen)
+    }
+
+    fn table(&self) -> Table {
+        let tilesets: Vec<TilesetChoice> = self
+            .tilesets()
+            .into_iter()
+            .map(|(asset, name, _)| TilesetChoice::new(&name, asset))
+            .collect();
+        menu_table(crate::embed::layers(), &tilesets)
+    }
+
+    /// Goes where `text` says, as *Go to Copied Link* does with what the
+    /// clipboard holds: only a link to a view; anything else is answered by
+    /// [`OffscreenViewer::said`].
+    pub fn go_to_link(&mut self, text: &str) -> Result<(), String> {
+        self.requests
+            .send(Request::Pasted(Some(text.to_owned())))
+            .map_err(|_| "the session has ended".to_owned())
+    }
+
+    /// The last thing the application said to the person, for the few
+    /// seconds it stands: what the window's title bar shows.
+    pub fn said(&self) -> Option<&str> {
+        self.app.notice_text()
+    }
+
+    /// The budget's line, while *Budget Line* is on.
+    pub fn budget_line(&self) -> Option<String> {
+        self.app.budget_line_text()
     }
 
     /// The frame is now `size` device pixels.

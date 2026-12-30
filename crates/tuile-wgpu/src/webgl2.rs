@@ -14,6 +14,8 @@
 //! the ground shader at the slot budget a WebGL2 device reports is held to
 //! WebGL2's sixteen texture units per fragment stage.
 
+use crate::ground_paint::PaintSheets;
+
 /// The texture units a WebGL2 fragment stage is guaranteed: `MAX_TEXTURE_IMAGE_UNITS`.
 const WEBGL2_TEXTURE_UNITS: u32 = 16;
 
@@ -82,7 +84,12 @@ fn every_viewer_shader_runs_on_webgl2() {
     ] {
         webgl2(
             &format!("ground ({slots} slots)"),
-            &crate::renderer::ground_wgsl(slots, true, true),
+            &crate::renderer::ground_wgsl(
+                slots,
+                true,
+                crate::context::SunMaps::Unbound,
+                PaintSheets::Unbound,
+            ),
         );
     }
     webgl2("overlay", include_str!("overlay.wgsl"));
@@ -165,16 +172,95 @@ fn webgl2_slots() -> u32 {
 #[test]
 fn the_ground_fits_webgl2_texture_units() {
     let slots = webgl2_slots();
-    let glsl = webgl2("ground", &crate::renderer::ground_wgsl(slots, true, true));
-    // Of the module's stages, the one that binds the most: the fragment's.
-    let samplers = glsl
-        .iter()
-        .map(|stage| stage.matches("uniform highp sampler2D").count() as u32)
-        .max()
-        .expect("a stage");
+    // WebGL2 has no unit to spare for the sun's map: its ground is built
+    // without it.
+    assert!(!crate::context::shadow_unit(WEBGL2_TEXTURE_UNITS, slots));
+    let glsl = webgl2(
+        "ground",
+        &crate::renderer::ground_wgsl(
+            slots,
+            true,
+            crate::context::SunMaps::Unbound,
+            PaintSheets::Unbound,
+        ),
+    );
+    let samplers = fragment_samplers(&glsl);
     assert!(
         samplers <= WEBGL2_TEXTURE_UNITS,
         "{samplers} samplers in the fragment stage; WebGL2 guarantees {WEBGL2_TEXTURE_UNITS}"
     );
     assert!(samplers > slots, "every imagery slot is a sampler");
+}
+
+/// Of a translated module's stages, the samplers of the one that binds the
+/// most: the fragment's. A shadow sampler counts: `sampler2DShadow` starts
+/// as `sampler2D` does.
+fn fragment_samplers(glsl: &[String]) -> u32 {
+    glsl.iter()
+        .map(|stage| stage.matches("uniform highp sampler2D").count() as u32)
+        .max()
+        .expect("a stage")
+}
+
+/// **The sun's map costs one texture unit, and never an imagery slot.**
+/// WebGL2 and the WebGPU baseline (16 units) keep every slot they had and
+/// get no shadow binding; a stage with units beyond the imagery's ceiling
+/// (Metal's 128) binds the map with exactly one sampler more, at the same
+/// imagery slots.
+#[test]
+fn the_suns_map_takes_a_spare_unit_never_an_imagery_slot() {
+    for units in [WEBGL2_TEXTURE_UNITS, 16] {
+        let slots =
+            tuile_core::raster::imagery_slots(units - tuile_atmosphere::gpu::GROUND_TEXTURES);
+        assert_eq!(
+            slots,
+            webgl2_slots(),
+            "{units} units: the imagery's slots as before"
+        );
+        assert!(!crate::context::shadow_unit(units, slots), "{units} units");
+    }
+    let units = 128;
+    let slots = tuile_core::raster::imagery_slots(units - tuile_atmosphere::gpu::GROUND_TEXTURES);
+    assert_eq!(slots, tuile_core::raster::USEFUL_IMAGERY_SLOTS);
+    assert!(crate::context::shadow_unit(units, slots));
+    let without = fragment_samplers(&webgl2(
+        "ground, no map",
+        &crate::renderer::ground_wgsl(
+            slots,
+            true,
+            crate::context::SunMaps::Unbound,
+            PaintSheets::Unbound,
+        ),
+    ));
+    let with = fragment_samplers(&webgl2(
+        "ground, the map",
+        &crate::renderer::ground_wgsl(
+            slots,
+            true,
+            crate::context::SunMaps::Compared,
+            PaintSheets::Unbound,
+        ),
+    ));
+    assert_eq!(
+        with,
+        without + crate::context::SHADOW_TEXTURES,
+        "the map's cost, stated"
+    );
+    // A host's paint takes the next one, and only where there is one.
+    assert!(!crate::context::paint_unit(16, webgl2_slots()));
+    assert!(crate::context::paint_unit(units, slots));
+    let painted = fragment_samplers(&webgl2(
+        "ground, painted",
+        &crate::renderer::ground_wgsl(
+            slots,
+            true,
+            crate::context::SunMaps::Compared,
+            PaintSheets::Bound,
+        ),
+    ));
+    assert_eq!(
+        painted,
+        with + crate::context::PAINT_TEXTURES,
+        "the paint's cost, stated"
+    );
 }

@@ -125,6 +125,10 @@ fn shots() -> Vec<Shot> {
             when_the_sun_is_at(-0.6),
             true,
         ),
+        // A slice of day in a moonless night: the meter on its way from the
+        // night's to the day's, at two places of it.
+        a_slice_of_day("a slice of day, 27° E", 27.0),
+        a_slice_of_day("a slice of day, 55° E", 55.0),
         Shot {
             name: "far 61.8 Mm",
             lon: 5.0,
@@ -156,6 +160,22 @@ fn shots() -> Vec<Shot> {
             moon: true,
         },
     ]
+}
+
+/// From 3 000 km over the tropic at `lon` degrees east, looking north at
+/// the limb, the morning's edge at the side of the frame:
+/// 2026-12-27T02:22Z.
+fn a_slice_of_day(name: &'static str, lon: f64) -> Shot {
+    Shot {
+        name,
+        lon,
+        lat: 25.0,
+        height: 3.0e6,
+        heading: 0.0,
+        pitch: -59.0,
+        instant: 1_798_338_120.0,
+        moon: false,
+    }
 }
 
 struct Light {
@@ -405,4 +425,55 @@ fn the_compute_pass_makes_the_cpus_light() {
 #[test]
 fn the_drawn_pass_makes_the_cpus_light() {
     the_gpu_light_is_the_cpus(SkyViewPass::Render);
+}
+
+/// The least light a frame lends its darkest ground is a value a host
+/// states (`CameraResponse::shown_floor`), the law unchanged: under the
+/// day's exposure it is the floor stated, so a quarter of the floor is a
+/// quarter of the light — on the CPU and on the GPU alike. An engine before
+/// it showed a sixteenth; the default is a sixty-fourth.
+#[test]
+fn the_least_light_is_the_shown_floor_a_host_states() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping GPU test: no usable adapter");
+        return;
+    };
+    let pass_kind = SkyViewPass::Render;
+    let bind_layout = layout(&device, wgpu::ShaderStages::FRAGMENT, true);
+    let mut atmosphere = AtmosphereGpu::new(&device, &bind_layout, pass_kind);
+    atmosphere.hold_with(&queue, AtmosphereParams::default(), LutAtmosphere::of);
+    let pass = FrameLightPass::new(&device, &atmosphere, pass_kind);
+    let model = LutAtmosphere::of(AtmosphereParams::default());
+    let noon = shots()
+        .into_iter()
+        .find(|s| s.name == "summit noon")
+        .expect("noon");
+    assert_eq!(
+        SkyLook::default().calibration.camera.shown_floor,
+        1.0 / 64.0,
+        "the default"
+    );
+    let least = |floor: f32| {
+        let mut look = SkyLook::default();
+        look.calibration.camera.shown_floor = floor;
+        let c = cpu(&noon, &model, &look).uniform.least;
+        let g = gpu_light(&device, &queue, &atmosphere, &pass, &noon, &look)
+            .uniform
+            .least;
+        close(&format!("least under {floor}"), g, c, 0.02, 0.0);
+        (c, g)
+    };
+    let (old_cpu, old_gpu) = least(1.0 / 16.0);
+    let (new_cpu, new_gpu) = least(1.0 / 64.0);
+    for c in 0..3 {
+        for (what, old, new) in [
+            ("CPU", old_cpu[c], new_cpu[c]),
+            ("GPU", old_gpu[c], new_gpu[c]),
+        ] {
+            assert!(
+                (old / new - 4.0).abs() < 0.01,
+                "{what}: a sixteenth lends {old}, a sixty-fourth {new}: not four times"
+            );
+        }
+    }
 }

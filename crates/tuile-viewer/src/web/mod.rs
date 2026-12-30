@@ -35,6 +35,8 @@ mod log;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod menu;
 #[cfg(target_arch = "wasm32")]
+pub mod modules;
+#[cfg(target_arch = "wasm32")]
 pub mod page;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod popup;
@@ -55,4 +57,6 @@ pub mod worker;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use session::{Budget, Gate, Started};
 #[cfg(target_arch = "wasm32")]
-pub(crate) use system::{keep_compression, keep_lighting, keep_the_view, keep_tilesets_on};
+pub(crate) use system::{
+    keep_compression, keep_lighting, keep_sea, keep_the_view, keep_tilesets_on,
+};

@@ -7,8 +7,10 @@
 
 mod support;
 
-use support::moving::{self, Shape};
-use tuile_film_native::{render, Ahead, Error, FrameOut, Observer, Order, ReadAhead, Sink, Tone};
+use support::moving::{self, Renewed, Shape};
+use tuile_film_native::{
+    render, Ahead, Error, FrameOut, Observer, Order, ReadAhead, RenewedTile, Sink, Tone,
+};
 
 fn has_adapter() -> bool {
     pollster::block_on(async {
@@ -114,7 +116,7 @@ async fn what_the_next_frames_need_is_made_before_they_need_it() {
     let shape = Shape::small();
     let written = moving::write(dir.path(), shape).await;
     let mut took = Took::default();
-    render(
+    let done = render(
         &written.sources,
         &written.film,
         &order(),
@@ -124,6 +126,14 @@ async fn what_the_next_frames_need_is_made_before_they_need_it() {
     )
     .await
     .expect("render");
+    // The render says what drew it: the receipt two platforms are compared by.
+    let card = done.card.expect("the card is said");
+    assert!(
+        !card.adapter.is_empty() && !card.backend.is_empty(),
+        "{card:?}"
+    );
+    assert_eq!(card.supersample, order().supersample.max(1));
+    assert!(card.limits.texture_side >= 2048, "{card:?}");
     // A tile's mesh and each imagery tile of its drape: no two tiles of
     // the film share one.
     let per_tile = 1 + (shape.cells * shape.cells) as usize;
@@ -137,6 +147,55 @@ async fn what_the_next_frames_need_is_made_before_they_need_it() {
         );
         let early = if n == 0 { 0 } else { entered * per_tile };
         assert_eq!(ahead.early, early, "frame {frame}: {ahead:?}");
+    }
+}
+
+/// A tile the store has renewed since the bake ends the render where it is
+/// needed, by its layer and its place: terrain or imagery, made ahead or on
+/// the render's thread. No picture is made of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tile_renewed_since_the_bake_is_named_and_not_drawn() {
+    if !has_adapter() {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    }
+    for (renewed, layer) in [
+        (Renewed::Terrain, moving::TERRAIN),
+        (Renewed::Imagery, moving::IMAGERY),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let shape = Shape {
+            renewed,
+            ..Shape::small()
+        };
+        let written = moving::write(dir.path(), shape).await;
+        for frames in [0, ReadAhead::FRAMES] {
+            let ahead = ReadAhead {
+                frames,
+                ..ReadAhead::default()
+            };
+            let mut pictures = Digests::default();
+            let failed = render(
+                &written.sources,
+                &written.film,
+                &Order { ahead, ..order() },
+                &mut (),
+                &mut pictures,
+                &mut (),
+            )
+            .await
+            .expect_err("drawn from another tile than the one baked");
+            let named = failed.downcast_ref::<RenewedTile>();
+            assert_eq!(
+                named.map(|tile| tile.layer.as_str()),
+                Some(layer),
+                "{frames} frames ahead: {failed}"
+            );
+            assert!(
+                pictures.0.len() < shape.frames as usize,
+                "the frame that needs it was drawn"
+            );
+        }
     }
 }
 

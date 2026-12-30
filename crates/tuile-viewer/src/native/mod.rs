@@ -53,6 +53,9 @@ pub(crate) fn keep_the_view(link: Option<&str>) {
 /// session — a file in the application's support directory, removed when
 /// none is on.
 pub(crate) fn keep_tilesets_on(on: &[i64]) {
+    // The page's one switch is for all of them, and the next launch reads it
+    // first: a choice made one by one takes its place.
+    host::keep_switch(settings::SHOW_TILESETS_KEY, false);
     let Some(file) = host::tilesets_on_file(&host::Machine) else {
         return;
     };
@@ -71,6 +74,10 @@ pub(crate) fn keep_tilesets_on(on: &[i64]) {
 /// for the next session — a file in the application's support directory,
 /// removed when it is off, the default.
 pub(crate) fn keep_compression(choice: tuile_wgpu::ImageryCompression) {
+    host::keep_word(
+        host::IMAGERY_COMPRESSION_KEY,
+        crate::app::compression_name(choice),
+    );
     let Some(file) = host::compression_file(&host::Machine) else {
         return;
     };
@@ -94,8 +101,10 @@ pub(crate) fn compression_kept() -> Option<tuile_wgpu::ImageryCompression> {
 
 /// Keeps `lighting`, whether the person last asked for the ground lit, for
 /// the next session — a file in the application's support directory,
-/// removed when it is off, the default.
+/// removed when it is off, the default, and the switch of a phone's settings
+/// page, which the next launch reads first.
 pub(crate) fn keep_lighting(lighting: crate::lighting::Lighting) {
+    host::keep_switch(host::LIGHTING_KEY, lighting.is_on());
     let Some(file) = host::lighting_file(&host::Machine) else {
         return;
     };
@@ -115,6 +124,39 @@ pub(crate) fn lighting_kept() -> Option<crate::lighting::Lighting> {
     host::lighting_file(&host::Machine)
         .and_then(|file| std::fs::read_to_string(file).ok())
         .and_then(|text| crate::lighting::Lighting::named(&text).ok())
+}
+
+/// Keeps `sea`, what the person last asked of the sea, for the next session:
+/// a file in the application's support directory, removed for the default
+/// (off) — and, on a phone, the switch of its settings page, which the next
+/// launch reads first.
+pub(crate) fn keep_sea(sea: crate::sea::Sea) {
+    host::keep_switch(host::SEA_KEY, sea.is_on());
+    if let Some(file) = host::sea_file(&host::Machine) {
+        keep_sea_in(&file, sea);
+    }
+}
+
+fn keep_sea_in(file: &std::path::Path, sea: crate::sea::Sea) {
+    if sea == crate::sea::Sea::default() {
+        let _ = std::fs::remove_file(file);
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, format!("{}\n", sea.name()));
+}
+
+/// The sea the last session left, if it left one: a file that does not read
+/// as one is no choice at all.
+pub(crate) fn sea_kept() -> Option<crate::sea::Sea> {
+    sea_kept_in(&host::sea_file(&host::Machine)?)
+}
+
+fn sea_kept_in(file: &std::path::Path) -> Option<crate::sea::Sea> {
+    let text = std::fs::read_to_string(file).ok()?;
+    crate::sea::Sea::named(&text).ok()
 }
 
 /// The 3D Tiles tilesets the last session left switched on. A file that
@@ -296,7 +338,9 @@ fn session(
         record,
         tilesets,
         lighting,
+        sea,
         tileset_filter,
+        steep_faces,
     ) = match invocation {
         Ok(start::Invocation::Run {
             view,
@@ -309,7 +353,9 @@ fn session(
             record,
             tilesets,
             lighting,
+            sea,
             tileset_filter,
+            steep_faces,
             ..
         }) => (
             view,
@@ -322,7 +368,9 @@ fn session(
             record,
             tilesets,
             lighting,
+            sea,
             tileset_filter,
+            steep_faces,
         ),
         Ok(start::Invocation::Help) => {
             println!("{}", start::usage());
@@ -374,6 +422,7 @@ fn session(
             compression,
             encode_level,
             lighting,
+            sea,
             clock,
             scene: taken.opened.clone(),
         },
@@ -566,21 +615,29 @@ fn session(
         }),
         clock: scene.clock,
         air: scene.air,
+        compensation_ev: scene.compensation_ev,
+        played: scene.played,
         pinned_level: budget.pinned_level,
         profile: profile.clone(),
         retries,
         window: winit::window::Window::default_attributes(),
         controls: true,
+        air_toggle: true,
+        refining_indicator: true,
         backends,
         imagery_compression: compression,
         imagery_encode_level: encode_level,
         lighting,
+        sea: scene.sea,
+        // A desktop has it in the menu.
         record,
         tilesets: offered,
         tilesets_on: on.clone(),
-        tileset_detail: taken.detail,
+        tileset_fit: taken.fit,
         tileset_filter,
+        steep_faces,
         keeps_choices: true,
+        extensions: embedder.extensions(),
     };
 
     // Everything the engine counts, scrapeable, so the log can stop being a
@@ -618,4 +675,27 @@ fn session(
     drop(rt);
     outcome?;
     Ok(())
+}
+
+#[cfg(test)]
+mod sea_tests {
+    use super::*;
+    use crate::sea::Sea;
+
+    /// What the person chose is what the next session reads, state and all;
+    /// the default leaves nothing behind.
+    #[test]
+    fn the_sea_chosen_is_read_back_by_the_next_session() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("not-made-yet").join("sea");
+        assert_eq!(sea_kept_in(&file), None);
+        let on = Sea::default().turned(true);
+        for sea in [on, Sea { swell: 3.5, ..on }] {
+            keep_sea_in(&file, sea);
+            assert_eq!(sea_kept_in(&file), Some(sea));
+        }
+        keep_sea_in(&file, Sea::default());
+        assert!(!file.exists());
+        assert_eq!(sea_kept_in(&file), None);
+    }
 }

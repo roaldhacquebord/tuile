@@ -171,6 +171,9 @@ impl App {
         if indicator.opacity <= 0.0 {
             return None;
         }
+        if indicator.style == Style::Refining && !self.refining_indicator {
+            return None;
+        }
         let ui = self.ui_frame();
         let turn = self
             .stats
@@ -205,10 +208,11 @@ impl App {
         let camera = self.controller.camera;
         let moving = super::pacing::eye_moving(&camera, &target, self.pacing.last_camera.as_ref());
         self.pacing.last_camera = Some(camera);
-        // A sea the host clocks on: the picture moves on its own.
-        let stated: super::pacing::StatedClocks = self.sea.as_ref().map(|sea| sea.time);
-        let animating = stated != self.pacing.last_stated;
-        self.pacing.last_stated = stated;
+        // A sea clocked on, a host's or the viewer's own: the picture moves
+        // on its own.
+        let drawn = self.sea_drawn().copied();
+        let animating = drawn != self.pacing.last_sea;
+        self.pacing.last_sea = drawn;
         let busy = Busy {
             moving: moving || self.flight.is_some(),
             touching: self.touches.any(),
@@ -216,13 +220,21 @@ impl App {
             // kept: it is read back over the next few.
             indicator: indicator.is_some() || self.shutter.busy(),
             animating,
+            exposing: self.compensation.moves()
+                || self
+                    .scene_play
+                    .as_ref()
+                    .is_some_and(super::scene_play::ScenePlay::moves),
             uploaded: self.uploaded,
             pending_uploads: self.active.as_ref().map_or(0, |a| a.pump.pending_uploads()),
             sliding: self.active.as_ref().map_or(0, |a| a.pump.sliding()),
             fading: self.active.as_ref().map_or(0, |a| a.pump.fading()),
             loading: self.loading_now(),
             recording: self.records_every_frame(),
+            placing: self.overlays.grounded_pending(),
+            laying: self.paint_laying(),
         };
+        self.waves_only = busy.only_animating();
         self.demand.saw(Instant::now(), busy);
     }
 

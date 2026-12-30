@@ -1,0 +1,46 @@
+[package]
+name = "tuile-module"
+description = "Runs an author's module of a scene document — WebAssembly, sandboxed, metered, deterministic — the same in a window, a page and a film"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# What a module implements (`pose-signal`) and what it is given.
+tuile-scene = { version = "0.22.0", path = "../tuile-scene" }
+serde_json = { workspace = true }
+# The digest a module is named by: SHA-256 of its bytes.
+sha2 = "0.11"
+thiserror = { workspace = true }
+# The WebAssembly interpreter: pure Rust, MIT/Apache-2.0, builds for
+# wasm32 so the page runs the same code as a window and a film. Fuel meters
+# every call; the deterministic profile makes NaNs canonical, so a module's
+# numbers are the same on every target. No `wat` here (tests only), no SIMD.
+# `auto-dispatch` is required: the interpreter dispatches by tail calls, which
+# only an optimised build without debug assertions makes; in any other (and in
+# wasm without tail calls) each instruction would keep a native frame until
+# the stack overflows. With it, those builds dispatch in a loop.
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "deterministic", "auto-dispatch"] }
+
+# Where a module's bytes are found (`store`): the content store and the
+# fetcher are the core's traits, so the page, a window and a film look alike.
+tuile-core = { version = "0.22.0", path = "../tuile-core" }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+# The stores' futures, driven to completion in a test.
+pollster = { workspace = true }
+tempfile = { workspace = true }
+# The test modules, written as text.
+wat = "1"

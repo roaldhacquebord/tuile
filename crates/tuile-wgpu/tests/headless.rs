@@ -9,7 +9,9 @@
 
 use glam::{dvec3, DVec3, Mat4, Vec3};
 use tuile_core::content::{DecodedMesh, DecodedTexture, DecodedTileContent, MaterialDesc};
-use tuile_wgpu::{prepare, GpuContext, TileRenderer, ViewUniform, DEPTH_FORMAT, SAMPLES};
+use tuile_wgpu::{
+    prepare, DayNight, GpuContext, SteepFaces, TileRenderer, ViewUniform, DEPTH_FORMAT, SAMPLES,
+};
 
 const SIZE: u32 = 256;
 
@@ -319,24 +321,53 @@ fn an_unlit_material_is_not_shaded_by_its_facets() {
     );
 }
 
-/// What level ground of 0.1 comes back as, 0 to 255, with the sun `degrees`
-/// above the horizon: the light depends on that angle alone.
-fn ground_under_a_sun(params: [f32; 4], degrees: [f32; 4]) -> Option<[u8; 4]> {
+/// The radius of the planet under the tests' ground, metres.
+const RADIUS: f32 = 6.371e6;
+
+/// What ground of 0.1 comes back as, 0 to 255, its facet `tilt` degrees off
+/// the local vertical, with the sun at each of `elevations`, degrees over the
+/// local horizon, on the side the facet turns from; the ground's own day and
+/// night stated or not, the ambient term `ambient`.
+///
+/// The facet faces the eye (+z); the planet's centre is put so that the
+/// local vertical leans `tilt` from it, as on a slope that steep.
+fn ground_under_a_sun(
+    day_night: Option<DayNight>,
+    ambient: f32,
+    tilt: f32,
+    elevations: &[f32],
+) -> Option<Vec<u8>> {
     let gpu = gpu()?;
     let renderer = TileRenderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
     let mut content = quad_content(DVec3::ZERO);
     content.meshes[0].material.base_color_texture = None;
     content.meshes[0].material.base_color_factor = [0.1, 0.1, 0.1, 1.0];
     let tile = prepare(&gpu, &content, DVec3::ZERO);
-    Some(degrees.map(|degrees| {
-        let (up, along) = degrees.to_radians().sin_cos();
-        let view = ViewUniform {
-            sun_dir: [-along, 0.0, -up, 0.0],
-            params,
-            ..looking_down_z(2.5)
-        };
-        render_frame(&gpu, &renderer, &[&tile], &view).px(SIZE / 2, SIZE / 2)[0]
-    }))
+    let (sin_a, cos_a) = tilt.to_radians().sin_cos();
+    let vertical = Vec3::new(-sin_a, 0.0, cos_a);
+    // The local horizon on the side the facet turns from.
+    let horizon = Vec3::new(-cos_a, 0.0, -sin_a);
+    let centre = -RADIUS * vertical;
+    Some(
+        elevations
+            .iter()
+            .map(|degrees| {
+                let (up, along) = degrees.to_radians().sin_cos();
+                let to_sun = along * horizon + up * vertical;
+                let view = ViewUniform {
+                    sun_dir: [-to_sun.x, -to_sun.y, -to_sun.z, 0.0],
+                    params: [ambient, 0.0, 0.0, 0.0],
+                    atmosphere: tuile_atmosphere::AerialPerspective {
+                        earth: [centre.x, centre.y, centre.z, RADIUS],
+                        ..Default::default()
+                    },
+                    ..looking_down_z(2.5)
+                }
+                .with_day_night(day_night);
+                render_frame(&gpu, &renderer, &[&tile], &view).px(SIZE / 2, SIZE / 2)[0]
+            })
+            .collect(),
+    )
 }
 
 /// Linear light, 0 to 1, as an sRGB target stores it.
@@ -344,13 +375,20 @@ fn stored(linear: f32) -> u8 {
     (255.0 * (1.055 * linear.powf(1.0 / 2.4) - 0.055)).round() as u8
 }
 
-/// With a brightness by day the ground has that one from sunrise on, however
-/// high the sun; the one by night from six degrees under; and between them
-/// half-way at three.
+/// The stated day and night: 1.5 by day, 0.5 by night, a civil twilight.
+const DAY_NIGHT: DayNight = DayNight {
+    day: 1.5,
+    night: 0.5,
+    twilight: DayNight::CIVIL_TWILIGHT,
+};
+
+/// With a day and a night stated the ground has the day's brightness from
+/// sunrise on, however high the sun; the night's from six degrees under;
+/// and between them half-way at three.
 #[test]
 fn day_and_night_have_a_brightness_each() {
     let degrees = [10.0, 0.0, -3.0, -10.0];
-    let Some(seen) = ground_under_a_sun([0.5, 0.0, 0.0, 1.5], degrees) else {
+    let Some(seen) = ground_under_a_sun(Some(DAY_NIGHT), 0.0, 0.0, &degrees) else {
         return;
     };
     for ((seen, linear), degrees) in seen.into_iter().zip([0.15, 0.15, 0.10, 0.05]).zip(degrees) {
@@ -362,11 +400,12 @@ fn day_and_night_have_a_brightness_each() {
     }
 }
 
-/// Without one, the light is the ambient and the sun's height over it.
+/// Without one, the light is the ambient and the sun's height over the
+/// facet.
 #[test]
-fn without_a_brightness_by_day_the_light_follows_the_sun() {
+fn without_a_day_and_night_the_light_follows_the_sun() {
     let degrees = [90.0, 30.0, 0.0, -10.0];
-    let Some(seen) = ground_under_a_sun([0.5, 0.0, 0.0, 0.0], degrees) else {
+    let Some(seen) = ground_under_a_sun(None, 0.5, 0.0, &degrees) else {
         return;
     };
     for ((seen, linear), degrees) in seen.into_iter().zip([0.1, 0.075, 0.05, 0.05]).zip(degrees) {
@@ -375,6 +414,68 @@ fn without_a_brightness_by_day_the_light_follows_the_sun() {
             seen.abs_diff(expected) <= 1,
             "sun at {degrees}: {seen}, not {expected}"
         );
+    }
+}
+
+/// **Day and night are the sun's height over the local vertical, not over
+/// a facet.** A face 80° steep, turned from a sun 30° high — the sun under
+/// the face's own horizon — is in the day; and across the twilight, level
+/// ground and that face have one brightness at every height of the sun,
+/// rising with it, with no step: between two heights half a degree apart
+/// it moves by at most what the stated curve's steepest part moves over
+/// half a degree, and a level of rounding.
+#[test]
+fn a_steep_face_under_a_high_sun_is_in_the_day_and_the_edge_is_continuous() {
+    let Some(steep) = ground_under_a_sun(Some(DAY_NIGHT), 0.0, 80.0, &[30.0, 60.0]) else {
+        return;
+    };
+    for (seen, degrees) in steep.into_iter().zip([30.0, 60.0]) {
+        let expected = stored(0.15);
+        assert!(
+            seen.abs_diff(expected) <= 1,
+            "a steep face, the sun at {degrees}: {seen}, not the day's {expected}"
+        );
+    }
+    // From 2° over the horizon to 8° under it, by half degrees.
+    let elevations: Vec<f32> = (0..=20).map(|i| 2.0 - 0.5 * i as f32).collect();
+    let level = ground_under_a_sun(Some(DAY_NIGHT), 0.0, 0.0, &elevations).expect("a GPU");
+    let steep = ground_under_a_sun(Some(DAY_NIGHT), 0.0, 80.0, &elevations).expect("a GPU");
+    // The bound: the curve's steepest slope, 1.5 / sin(twilight) per unit of
+    // sine, over half a degree, times (day - night) × the ground's 0.1, in
+    // the target's bytes where they are steepest over this range (at the
+    // night's 0.05, the darkest), and one for rounding.
+    let t = DAY_NIGHT.twilight.sin();
+    let step = 0.5f32.to_radians();
+    let linear = 1.5 / t * step * (DAY_NIGHT.day - DAY_NIGHT.night) * 0.1;
+    let bytes_per_linear = 255.0 * 1.055 / 2.4 * 0.05f32.powf(1.0 / 2.4 - 1.0);
+    let bound = (linear * bytes_per_linear).ceil() as u8 + 1;
+    for (what, seen) in [("level", &level), ("steep", &steep)] {
+        for (i, pair) in seen.windows(2).enumerate() {
+            let (higher, lower) = (pair[0], pair[1]);
+            let at = elevations[i];
+            assert!(
+                lower <= higher,
+                "{what}: brighter as the sun goes down past {at}°: {higher} then {lower}"
+            );
+            assert!(
+                higher - lower <= bound,
+                "{what}: a step of {} past {at}°, over the bound {bound}",
+                higher - lower
+            );
+        }
+        let ends = [(seen[0], stored(0.15)), (seen[20], stored(0.05))];
+        for ((got, wanted), at) in ends
+            .into_iter()
+            .zip(["the day's at 2°", "the night's at 8° under"])
+        {
+            assert!(
+                got.abs_diff(wanted) <= 1,
+                "{what}: {got}, not {at} {wanted}"
+            );
+        }
+    }
+    for ((l, s), at) in level.iter().zip(&steep).zip(&elevations) {
+        assert!(l.abs_diff(*s) <= 1, "at {at}°: level {l}, steep {s}");
     }
 }
 
@@ -834,4 +935,119 @@ fn a_coarse_tableland_seen_from_orbit_through_the_air_shows_none_of_its_facets()
         spread < 0.6,
         "the facets show through the air: a pattern of {spread:.3} levels"
     );
+}
+
+/// The middle row, in linear light, of a face `steep_deg` from level seen
+/// from ten metres, wearing imagery of a quarter of a metre a texel whose
+/// columns are `column`: what an aerial photograph shows of a cliff, its
+/// pixels stretched down the face. The sun stands to the side.
+fn face_read_with(steep: SteepFaces, steep_deg: f32, column: fn(u32) -> u8) -> Option<Vec<f32>> {
+    const TEXELS: u32 = 64;
+    let gpu = gpu()?;
+    let mut content = quad_content(DVec3::ZERO);
+    // Sixteen metres of face, sixty-four texels across.
+    content.transform_local = Mat4::from_scale(Vec3::splat(8.0));
+    content.meshes[0].material.base_color_texture = None;
+    let texel = |i: u32| {
+        let c = column(i % TEXELS);
+        [c, c, c, 255]
+    };
+    let (sin, cos) = steep_deg.to_radians().sin_cos();
+    content.imagery = vec![tuile_core::raster::ImageryLayer {
+        source: 0,
+        coord: tuile_core::raster::ImageryCoord {
+            level: 4,
+            x: 2,
+            y: 3,
+        },
+        texture: std::sync::Arc::new(DecodedTexture::from_rgba8(
+            TEXELS,
+            TEXELS,
+            (0..TEXELS * TEXELS).flat_map(texel).collect(),
+        )),
+        coverage: [0.0, 0.0, 1.0, 1.0],
+        translation: [0.0, 0.0],
+        // Down the face the photograph moves by its level part alone.
+        scale: [1.0, cos],
+    }];
+    let tile = prepare(&gpu, &content, DVec3::ZERO);
+    // The face turned to the eye, the local vertical leaning from it.
+    let centre = -RADIUS * Vec3::new(0.0, sin, cos);
+    let travel = -Vec3::new(1.0, 0.0, 1.0).normalize();
+    let view = ViewUniform {
+        sun_dir: [travel.x, travel.y, travel.z, 0.0],
+        params: [0.0; 4],
+        atmosphere: tuile_atmosphere::AerialPerspective {
+            earth: [centre.x, centre.y, centre.z, RADIUS],
+            ..Default::default()
+        },
+        ..looking_down_z(10.0)
+    };
+    let renderer = TileRenderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.set_steep_faces(&gpu.queue, steep);
+    let frame = render_frame(&gpu, &renderer, &[&tile], &view);
+    let linear = |byte: u8| ((f32::from(byte) / 255.0 + 0.055) / 1.055).powf(2.4);
+    let row = (0..SIZE).map(|x| linear(frame.px(x, SIZE / 2)[0]));
+    Some(row.collect())
+}
+
+/// How far a row's light spreads, over its middle: 0 for one tone, 1 from
+/// black to white.
+fn contrast(row: &[f32]) -> f32 {
+    let (low, high) = row
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(l, h), v| (l.min(*v), h.max(*v)));
+    (high - low) / (high + low)
+}
+
+/// **Close to a cliff, a reading that covers metres takes the streaks a
+/// count of mip levels leaves.** Bands half a metre wide run down a face 85°
+/// steep, ten metres away. Three levels coarser than the sliver the sampler
+/// reads there is still a texel, and the bands stand whole; read over two
+/// metres, they are one tone. Level ground wears them whichever is asked.
+#[test]
+fn a_cliff_read_over_metres_has_no_streaks_from_close() {
+    let bands: fn(u32) -> u8 = |i| if i / 2 % 2 == 0 { 220 } else { 60 };
+    let levels = SteepFaces {
+        grain: 0.0,
+        ..SteepFaces::default()
+    };
+    let over = SteepFaces {
+        blur_over_m: 2.0,
+        ..levels
+    };
+    let seen = |steep, degrees| face_read_with(steep, degrees, bands).map(|r| contrast(&r));
+    let Some(streaked) = seen(levels, 85.0) else {
+        return;
+    };
+    let toned = seen(over, 85.0).expect("a GPU");
+    let level = seen(over, 0.0).expect("a GPU");
+    assert!(streaked > 0.6, "three levels already hid them: {streaked}");
+    assert!(toned < 0.1, "still streaked over two metres: {toned}");
+    assert!(level > 0.6, "level ground went soft: {level}");
+}
+
+/// **A cliff's relief takes the light, and level ground has none.** One tone
+/// of imagery under a sun to the side: with no relief the face is one tone,
+/// with it the blocks turned to the sun are lighter than those turned away.
+#[test]
+fn a_cliffs_relief_takes_the_light() {
+    let plain: fn(u32) -> u8 = |_| 160;
+    let flat = SteepFaces {
+        grain: 0.0,
+        ..SteepFaces::default()
+    };
+    let relief = SteepFaces {
+        relief: 0.5,
+        ..flat
+    };
+    let seen = |steep, degrees| face_read_with(steep, degrees, plain).map(|r| contrast(&r));
+    let Some(smooth) = seen(flat, 85.0) else {
+        return;
+    };
+    let rough = seen(relief, 85.0).expect("a GPU");
+    let level = seen(relief, 0.0).expect("a GPU");
+    assert!(smooth < 0.02, "a face with no relief: {smooth}");
+    assert!((0.05..0.9).contains(&rough), "the face's relief: {rough}");
+    assert!(level < 0.02, "relief on level ground: {level}");
 }

@@ -47,6 +47,7 @@ pub(crate) struct Plan {
     pub sources: SourcesSpec,
     pub profile: ProfileChoice,
     pub device_memory: Option<f64>,
+    pub gpu_memory_mib: Option<u32>,
     pub decode_workers: Option<u32>,
     /// The host's choice of how imagery is held. Off, the session starts at
     /// once; otherwise it waits for the page's device to say what it holds.
@@ -132,10 +133,14 @@ impl Started {
     /// session's scene: the answer arrives with the worker's
     /// `tilesetOpened`, or its `tilesetFailed`. A request already waiting
     /// for the same tileset is overtaken: its opening ends.
-    pub(crate) fn open_tileset(&self, asset: i64, detail: f64) -> crate::surface::Opening {
+    pub(crate) fn open_tileset(
+        &self,
+        asset: i64,
+        fit: crate::scene::TilesetFit,
+    ) -> crate::surface::Opening {
         let (answer, opening) = tokio::sync::oneshot::channel();
         self.tilesets.borrow_mut().insert(asset, answer);
-        self.link.post(&ToWorker::OpenTileset { asset, detail });
+        self.link.post(&ToWorker::OpenTileset { asset, fit });
         opening
     }
 
@@ -385,10 +390,11 @@ pub(crate) fn start(plan: &Plan) -> Launch {
     *weak_link.borrow_mut() = Rc::downgrade(&link);
     let start = {
         let link = Rc::downgrade(&link);
-        let (sources, profile, device_memory, decode_workers, telemetry) = (
+        let (sources, profile, device_memory, gpu_memory_mib, decode_workers, telemetry) = (
             plan.sources.clone(),
             plan.profile,
             plan.device_memory,
+            plan.gpu_memory_mib,
             plan.decode_workers,
             plan.telemetry.clone(),
         );
@@ -401,6 +407,7 @@ pub(crate) fn start(plan: &Plan) -> Launch {
                     opening: 0,
                     profile,
                     device_memory,
+                    gpu_memory_mib,
                     decode_workers,
                     imagery,
                     telemetry,

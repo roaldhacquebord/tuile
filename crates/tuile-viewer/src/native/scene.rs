@@ -27,7 +27,7 @@ const LONGEST_SCENE: u64 = 1024 * 1024;
 /// configuration are read: the air, and the tilesets.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Taken {
-    /// The scene, for its air and its look ([`Opened::tune`], through
+    /// The scene, for its air and its look ([`Opened::air`], through
     /// `settings::scene`).
     pub opened: Option<Opened>,
     /// The scene's tilesets, on offer beside the host's.
@@ -35,8 +35,8 @@ pub(crate) struct Taken {
     /// Those switched on at the start: the scene's visible ones, when it
     /// names tilesets and `--tileset` does not.
     pub on: Option<Vec<i64>>,
-    /// How finely each is refined, by asset (`crate::surface::options`).
-    pub detail: Vec<(i64, f64)>,
+    /// How each joins the scene, by asset (`crate::surface::options`).
+    pub fit: Vec<(i64, crate::scene::TilesetFit)>,
 }
 
 impl Taken {
@@ -55,7 +55,7 @@ impl Taken {
 /// The scene file at `path`, opened, or the sentence that says why not.
 pub(crate) fn read(path: &Path) -> Result<Opened, String> {
     let named = path.display();
-    let notation = crate::scene::notation_of(path)
+    let notation = crate::scene::Notation::of_file(path)
         .ok_or_else(|| format!("--scene {named}: a scene is a .yaml, .yml or .json file"))?;
     let size = std::fs::metadata(path)
         .map_err(|e| format!("--scene {named}: {e}"))?
@@ -66,7 +66,56 @@ pub(crate) fn read(path: &Path) -> Result<Opened, String> {
         ));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("--scene {named}: {e}"))?;
-    crate::scene::open(&text, notation).map_err(|refusal| format!("--scene {named}: {refusal}"))
+    let document = match notation {
+        crate::scene::Notation::Json => tuile_scene::from_json(&text),
+        crate::scene::Notation::Yaml => tuile_scene::from_yaml(&text),
+    }
+    .map_err(|e| format!("--scene {named}: {e}"))?;
+    let signals = signals(&document).map_err(|why| format!("--scene {named}: {why}"))?;
+    crate::scene::opened_with(&document, &signals)
+        .map_err(|refusal| format!("--scene {named}: {refusal}"))
+}
+
+/// Where the viewer keeps authors' modules, by digest
+/// ([`tuile_module::store::key`]): beside its cache, so that a module is
+/// fetched once, and a module put there is found with no address fetched.
+pub(crate) fn modules_dir() -> std::path::PathBuf {
+    tuile_native_fetchers::default_cache_dir().with_file_name("tuile-modules")
+}
+
+/// The camera module `document` names, made ready: found in the viewer's
+/// modules ([`modules_dir`]), else at the address the scene gives — its
+/// bytes the digest's either way — on a runtime of its own: the
+/// application's is not up yet. None is looked for when the camera is no
+/// module.
+fn signals(document: &tuile_scene::Document) -> Result<tuile_scene::Signals, String> {
+    let scene = document.compile();
+    if scene.signal_wanted().is_none() {
+        return Ok(tuile_scene::Signals::default());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let http = tuile_native_fetchers::NativeHttp::shared()
+            .await
+            .map_err(|e| e.to_string())?;
+        let modules = tuile_module::Modules::default()
+            .with_store(std::sync::Arc::new(tuile_module::store::Directory(
+                modules_dir(),
+            )))
+            .fetching_by(std::sync::Arc::new(http.clone()));
+        let signals = modules
+            .signals(&scene, tuile_scene::Signals::default())
+            .await
+            .map_err(|e| e.to_string());
+        // Closed before the application opens the same directory.
+        if let Err(why) = http.close().await {
+            tracing::warn!("the HTTP cache did not close: {why}");
+        }
+        signals
+    })
 }
 
 /// The asset `asset` names, if it names the host's own service: `service`,
@@ -131,7 +180,7 @@ pub(crate) fn apply(
             clock.rate = scene.rate;
         }
     }
-    if opened.lit && lighting.is_none() {
+    if opened.air.lit && lighting.is_none() {
         *lighting = Some(crate::lighting::Lighting::On);
     }
     match &opened.ground {
@@ -143,13 +192,18 @@ pub(crate) fn apply(
         Some(GroundFrom::Asset(asset)) => {
             settings.terrain = Some(of_the_host(asset, service)?);
         }
+        // The catalogue's entry, by the number its layers are asked for by:
+        // its relief answered by the catalogue's sources.
+        Some(GroundFrom::Catalogue { id, .. }) => {
+            settings.terrain = Some(crate::catalogue::asset_of(id));
+        }
         None => {}
     }
     // `--imagery-template` and `--imagery` win: each names the layer.
     if let Some(layer) = &opened.imagery {
         if addresses.imagery.is_none() && imagery.is_none() {
             let attribution = layer.attribution.as_deref().unwrap_or("");
-            let choice = match &layer.from {
+            let mut choice = match &layer.from {
                 ImageryFrom::Template {
                     template,
                     geographic,
@@ -190,6 +244,9 @@ pub(crate) fn apply(
                     attribution,
                 ),
             };
+            if let Some(pictures) = layer.pictures {
+                choice.pictures = pictures;
+            }
             settings.imagery = vec![choice];
         }
     }
@@ -197,7 +254,7 @@ pub(crate) fn apply(
     for tileset in &opened.tilesets {
         let asset = of_the_host(&tileset.from, service)?;
         taken.offered.push(TilesetChoice::new(&tileset.name, asset));
-        taken.detail.push((asset, tileset.detail));
+        taken.fit.push((asset, tileset.fit));
     }
     if !opened.tilesets.is_empty() && tilesets.is_none() {
         taken.on = Some(
@@ -217,6 +274,7 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::TilesetFit;
     use crate::start::{parse, StartView};
 
     const VALLEY: &str = include_str!("../../scenes/valley.yaml");
@@ -233,6 +291,8 @@ mod tests {
         vec![
             ImageryChoice::new("aerial", "Aerial", 2, "© host"),
             ImageryChoice::new("roads", "Roads", 3, "© host"),
+            ImageryChoice::new("bare", "Bare ground", 4, "© host")
+                .with_pictures(tuile_core::raster::Pictures::Reflectance),
         ]
     }
 
@@ -251,6 +311,70 @@ mod tests {
             &mut settings,
         );
         (invocation, settings, taken)
+    }
+
+    /// A tileset whose content stands on the ground reaches the session
+    /// so: the ground under it is not refined coarser.
+    #[test]
+    fn a_tileset_that_keeps_the_ground_is_taken_so() {
+        let opened = crate::scene::open(
+            "scene: 0\n\
+             layers:\n\
+             \x20 - { name: trees, kind: tileset, from: { asset-service: { service: main, asset: 41 } }, ground: kept }\n\
+             \x20 - { name: face, kind: tileset, from: { asset-service: { service: main, asset: 42 } } }\n",
+            crate::scene::Notation::Yaml,
+        )
+        .expect("opens");
+        let (_, _, taken) = applied(opened, &[]);
+        let taken = taken.expect("applied");
+        assert_eq!(
+            taken.fit,
+            vec![
+                (
+                    41,
+                    TilesetFit {
+                        detail: 1.0,
+                        covers_ground: false
+                    }
+                ),
+                (42, TilesetFit::default())
+            ]
+        );
+    }
+
+    /// What a scene says its pictures are reaches the layer drawn, from
+    /// every place imagery comes from; left out, a layer of the host's list
+    /// stays what the host said.
+    #[test]
+    fn a_scenes_pictures_are_the_layers() {
+        use tuile_core::raster::Pictures::{Photograph, Reflectance};
+        let drawn = |from: &str, rest: &str| {
+            let text = format!(
+                "scene: 0\nlayers:\n  - {{ name: a, kind: imagery, from: {{ {from} }}{rest} }}\n"
+            );
+            let opened = crate::scene::open(&text, crate::scene::Notation::Yaml).expect("opens");
+            let (_, settings, taken) = applied(opened, &[]);
+            taken.expect("applied");
+            settings.imagery[0].pictures
+        };
+        for from in [
+            "tiles: { template: \"https://t.example/{z}/{x}/{y}.webp\" }",
+            "asset-service: { service: main, asset: 41 }",
+            "catalogue: roads",
+        ] {
+            assert_eq!(
+                drawn(from, ", pictures: reflectance"),
+                Reflectance,
+                "{from}"
+            );
+            assert_eq!(drawn(from, ", pictures: photograph"), Photograph, "{from}");
+            assert_eq!(drawn(from, ""), Photograph, "{from}");
+        }
+        assert_eq!(drawn("catalogue: bare", ""), Reflectance);
+        assert_eq!(
+            drawn("catalogue: bare", ", pictures: photograph"),
+            Photograph
+        );
     }
 
     /// Every part of the scene reaches the path the viewer already has for
@@ -303,7 +427,19 @@ mod tests {
             ]
         );
         assert_eq!(taken.on, Some(vec![96188]), "the dam is switched off");
-        assert_eq!(taken.detail, vec![(96188, 2.0), (75343, 1.0)]);
+        assert_eq!(
+            taken.fit,
+            vec![
+                (
+                    96188,
+                    TilesetFit {
+                        detail: 2.0,
+                        covers_ground: true
+                    }
+                ),
+                (75343, TilesetFit::default())
+            ]
+        );
         // The host's offer comes first; a tileset it has already is not
         // offered twice.
         assert_eq!(
@@ -314,7 +450,7 @@ mod tests {
             ]
         );
         let mut air = tuile_atmosphere::AirTuning::default();
-        taken.opened.as_ref().expect("the scene").tune(&mut air);
+        taken.opened.as_ref().expect("the scene").air.tune(&mut air);
         assert_eq!(air.look.contrast, Some(1.1));
     }
 
@@ -405,6 +541,24 @@ mod tests {
         assert_eq!(
             taken.expect_err("another service").path,
             "/layers/0/from/asset-service/service"
+        );
+    }
+
+    /// **A relief from the catalogue is its entry's**: asked for by the
+    /// number the catalogue's sources answer for that entry, as its layers
+    /// are.
+    #[test]
+    fn a_relief_from_the_catalogue_is_its_entrys() {
+        let opened = crate::scene::open(
+            "scene: 0\nground:\n  from: { catalogue: example.relief }\n",
+            crate::scene::Notation::Yaml,
+        )
+        .expect("opens");
+        let (_, settings, taken) = applied(opened, &[]);
+        taken.expect("applied");
+        assert_eq!(
+            settings.terrain,
+            Some(crate::catalogue::asset_of("example.relief"))
         );
     }
 
@@ -531,7 +685,19 @@ mod tests {
                 TilesetChoice::new("dam", 75343)
             ]
         );
-        assert_eq!(start.tileset_detail, vec![(96188, 2.0), (75343, 1.0)]);
+        assert_eq!(
+            start.tileset_fit,
+            vec![
+                (
+                    96188,
+                    TilesetFit {
+                        detail: 2.0,
+                        covers_ground: true
+                    }
+                ),
+                (75343, TilesetFit::default())
+            ]
+        );
         let imagery = start.host.imagery();
         assert_eq!(imagery.len(), 1);
         assert_eq!(imagery[0].asset, FIRST_TEMPLATE_ASSET);

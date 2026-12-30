@@ -134,6 +134,14 @@ impl TileFetcher for Held<dyn TileFetcher> {
     async fn fetch_cacheable(&self, url: &url::Url) -> Result<Fetched<Bytes>, FetchError> {
         self.0.fetch_cacheable(url).await
     }
+
+    async fn fetch_range(
+        &self,
+        url: &url::Url,
+        range: std::ops::Range<u64>,
+    ) -> Result<Bytes, FetchError> {
+        self.0.fetch_range(url, range).await
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -152,6 +160,10 @@ impl TerrainSource for Held<dyn TerrainSource> {
 
     fn stored(&self, out: &mut tuile_core::budget::ByLevel) -> bool {
         self.0.stored(out)
+    }
+
+    fn vertices_per_side(&self, coord: tuile_terrain::TileCoord) -> Option<usize> {
+        self.0.vertices_per_side(coord)
     }
 }
 

@@ -13,11 +13,16 @@ members = [
     "crates/tuile-budget-sim",
     "crates/tuile-ground",
     "crates/tuile-cesium-ion",
+    "crates/tuile-extension",
     "crates/tuile-farm",
+    "crates/tuile-durable",
     "crates/tuile-film",
     "crates/tuile-overlay",
     "crates/tuile-film-gpu",
     "crates/tuile-film-native",
+    "crates/tuile-film-durable",
+    "crates/tuile-film-render",
+    "crates/tuile-film-web",
     "crates/tuile-forecast-bench",
     "crates/tuile-mp4",
     "crates/tuile-pack-api",
@@ -30,14 +35,18 @@ members = [
     "crates/tuile-camera",
     "crates/tuile-catalogue",
     "crates/tuile-datasets",
+    "crates/tuile-geoid",
     "crates/tuile-native-fetchers",
     "crates/tuile-pack",
     "crates/tuile-core",
     "crates/tuile-hydra",
     "crates/tuile-metrics",
+    "crates/tuile-module",
     "crates/tuile-planetary",
     "crates/tuile-pnts",
     "crates/tuile-radiometry",
+    "crates/tuile-raster",
+    "crates/tuile-raster-bake",
     "crates/tuile-record",
     "crates/tuile-star-catalogue",
     "crates/tuile-storage-foyer",
@@ -63,7 +72,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.19.0"
+version = "0.22.0"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -138,6 +147,9 @@ bytes = "1.11.1"
 # nothing for them. The de facto standard, no_std, wasm-clean.
 smallvec = "1.15.2"
 async-trait = "0.1.89"
+# The world geoid from EGM96's spherical harmonics, with no default
+# features: those fetch rasters at build time (tuile-geoid).
+egm96 = { version = "0.3.2", default-features = false }
 url = "2.5.8"
 futures-channel = "0.3.32"
 futures-core = "0.3.32"

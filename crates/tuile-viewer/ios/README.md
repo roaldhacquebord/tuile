@@ -86,9 +86,30 @@ says what is held: `imagery ASTC 4x4 23 MiB (276 × 85 KiB)`.
 
 Off by default, as on every viewer: the ground is the imagery as sampled,
 with no sun shading and no air — the lit ground is most of the GPU's work at
-rest. **Settings › Tuile › Lighting** turns it on at the next launch; a
-`tuile://view?lighting=on` link turns it on now and keeps the choice, and
-`--lighting on|off` as a launch argument wins over both.
+rest. **View › Lighting** in the menu turns it on now and keeps the choice,
+as a `tuile://view?lighting=on` link does; **Settings › Tuile › Lighting** is
+the same switch, followed as the application comes back to the front.
+`--lighting on|off` as a launch argument wins over both at the start.
+
+## The menu
+
+The button at the top right of the safe area opens the desktop's menus —
+View, Go, Imagery, Time, Budget, 3D Tiles when the host offers any — from the
+same table (`src/menu.rs`), as the system's own. Every entry is there. A
+snapshot goes to `Documents/Pictures/Tuile` and a recording to
+`Documents/tuile-recordings`, which the Files application shows under *On My
+iPhone › Tuile*.
+
+## Procedural sea
+
+Off by default. **View › Procedural Sea** in the menu turns it on and off now
+and keeps the choice, as a `tuile://view?sea=on` link does; **Settings › Tuile
+› Procedural Sea** is the same switch, followed as the application comes back
+to the front. `--sea on|off[,swell=3][,wind=240]` as a launch argument wins
+over both at the start. Waves are drawn where the terrain's water mask says
+there is water, and the screen is redrawn for them only while one can be seen:
+from high up, or with no water in view, the application rests as it does
+without.
 
 ## What it does differently on a phone
 

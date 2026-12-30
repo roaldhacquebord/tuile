@@ -35,17 +35,24 @@ fn the_designs_look_reads() {
     assert_eq!(look.white_balance, [1.0; 3]);
 }
 
-/// The design's `time` example holds `chapters` and a `pace` that varies,
-/// which this version does not read: refused by capability, naming the
-/// first.
+/// The design's `time` example reads whole: its clock that varies, and its
+/// chapters.
 #[test]
-fn the_designs_time_is_refused_for_its_pace_and_chapters() {
-    let error = fragment(include_str!("examples/design-7-time.yaml")).unwrap_err();
-    assert_eq!(error.path.pointer(), "/time/chapters");
-    assert!(
-        matches!(error.kind, ErrorKind::NotInThisVersion { .. }),
-        "{error}"
-    );
+fn the_designs_time_reads() {
+    let document = fragment(include_str!("examples/design-7-time.yaml")).unwrap();
+    let chapters = document.time.as_ref().unwrap().chapters.clone().unwrap();
+    assert_eq!(chapters["climb"], 30.0);
+    // 1200 scene seconds at the 30th shown second, linear between keys, the
+    // world held after 90 s.
+    let scene = document.compile();
+    assert_eq!(scene.scene_s(0.0), 0.0);
+    assert_eq!(scene.scene_s(30.0), 1200.0);
+    assert_eq!(scene.scene_s(40.0), 1300.0);
+    assert_eq!(scene.scene_s(120.0), 5400.0);
+    // And read back: the first shown second a scene second is reached at.
+    assert_eq!(scene.shown_s(0.0), Some(0.0));
+    assert!((scene.shown_s(1300.0).unwrap() - 40.0).abs() < 1e-9);
+    assert_eq!(scene.shown_s(5401.0), None);
     // Its date alone reads.
     let document = fragment("time:\n  at: \"2026-06-21T13:05:00Z\"\n").unwrap();
     assert_eq!(
@@ -261,13 +268,22 @@ fn every_example_reads_back_from_both_notations() {
 
 /// The documents every surface builds (Rust, TypeScript, Python), with the
 /// digest each must reach. The digests were computed outside this crate.
-const SHARED: [(&str, &str); 6] = [
+/// `authoring` is `evening` with an authoring tool's value beside it, and
+/// reaches the evening's digest.
+const SHARED: [(&str, &str); 13] = [
     ("empty", include_str!("shared/empty.json")),
     ("evening", include_str!("shared/evening.json")),
     ("diagram", include_str!("shared/diagram.json")),
     ("bodies", include_str!("shared/bodies.json")),
     ("view", include_str!("shared/view.json")),
     ("tilesets", include_str!("shared/tilesets.json")),
+    ("authoring", include_str!("shared/authoring.json")),
+    ("flyover", include_str!("shared/flyover.json")),
+    ("turn", include_str!("shared/turn.json")),
+    ("film", include_str!("shared/film.json")),
+    ("reflectance", include_str!("shared/reflectance.json")),
+    ("opened", include_str!("shared/opened.json")),
+    ("photographs", include_str!("shared/photographs.json")),
 ];
 
 #[test]
@@ -296,7 +312,7 @@ fn the_shared_documents_reach_their_digests() {
 /// in both notations, and compiles to what a host opens on.
 #[test]
 fn the_first_scene_reads_in_both_notations_and_compiles() {
-    use tuile_scene::{Place, Pose, Provider, Scheme, Tiles};
+    use tuile_scene::{Camera, Place, Pose, Provider, ResolvedPace, Scheme, Tiles, View};
 
     let yaml = from_yaml(include_str!("examples/view.yaml")).unwrap();
     let json = from_json(include_str!("examples/view.json")).unwrap();
@@ -304,7 +320,7 @@ fn the_first_scene_reads_in_both_notations_and_compiles() {
     assert_eq!(yaml.digest(), json.digest());
 
     let scene = yaml.compile();
-    assert_eq!(scene.pace, 30.0);
+    assert_eq!(scene.pace, ResolvedPace::Rate(30.0));
     assert_eq!(
         scene.at,
         At::Instant {
@@ -312,17 +328,34 @@ fn the_first_scene_reads_in_both_notations_and_compiles() {
             unix_seconds: 1_782_061_920.0,
         }
     );
+    // The pose as written, bit for bit, at every instant.
+    for shown_s in [0.0, 1.5, 3600.0] {
+        assert_eq!(
+            scene.view_at(shown_s),
+            Ok(Some(View {
+                eye: Place {
+                    lon: 0.1418,
+                    lat: 42.9365,
+                    height_m: 3100.0,
+                },
+                heading_deg: 290.0,
+                pitch_deg: 8.0,
+                field_deg: None,
+                exact: None,
+            }))
+        );
+    }
     assert_eq!(
-        scene.view,
-        Some(Pose {
-            eye: Place {
+        scene.camera,
+        Some(Camera::fixed(Pose::fixed(
+            Place {
                 lon: 0.1418,
                 lat: 42.9365,
                 height_m: 3100.0,
             },
-            heading_deg: 290.0,
-            pitch_deg: 8.0,
-        })
+            290.0,
+            8.0
+        )))
     );
     let ground = scene.ground.unwrap();
     assert_eq!(
@@ -334,11 +367,11 @@ fn the_first_scene_reads_in_both_notations_and_compiles() {
     assert_eq!(scene.imagery[0].name, "aerial");
     assert_eq!(
         scene.imagery[0].from,
-        Provider::Tiles(Tiles {
+        Some(Provider::Tiles(Tiles {
             template: "https://tiles.example/aerial/{z}/{x}/{y}.webp?v=2".to_owned(),
             scheme: Some(Scheme::Webmercator),
             levels: Some([0, 19]),
-        })
+        }))
     );
 }
 
@@ -368,8 +401,12 @@ fn sources_are_named_by_the_hosts_catalogue() {
 #[test]
 fn the_empty_document_leaves_the_view_and_the_sources_to_the_host() {
     let scene = from_yaml("scene: 0\n").unwrap().compile();
-    assert_eq!(scene.pace, tuile_scene::compile::REAL_TIME_PACE);
-    assert_eq!(scene.view, None);
+    assert_eq!(
+        scene.pace,
+        tuile_scene::ResolvedPace::Rate(tuile_scene::compile::REAL_TIME_PACE)
+    );
+    assert_eq!(scene.camera, None);
+    assert_eq!(scene.view_at(0.0), Ok(None));
     assert_eq!(scene.ground, None);
     assert!(scene.imagery.is_empty());
 }
@@ -389,16 +426,107 @@ fn tilesets_come_from_three_places_and_keep_their_order() {
     assert_eq!(names, ["city", "survey", "campus"]);
     assert_eq!(
         scene.tilesets[0].from,
-        Provider::Url("https://tiles.example/city/tileset.json".to_owned())
+        Some(Provider::Url(
+            "https://tiles.example/city/tileset.json".to_owned()
+        ))
     );
     assert_eq!(scene.tilesets[1].detail, Some(2.0));
     assert_eq!(
         scene.tilesets[2].from,
-        Provider::AssetService(AssetService {
+        Some(Provider::AssetService(AssetService {
             service: "main".to_owned(),
             asset: 96188,
-        })
+        }))
     );
-    assert_eq!(scene.tilesets[2].visible, Some(false));
+    assert_eq!(scene.tilesets[2].visible, Some(false.into()));
+    assert!(!scene.tilesets[2].drawn() && scene.tilesets[0].drawn());
     assert_eq!(scene.tilesets[0].visible, None);
+}
+
+/// An imagery layer says what its pictures are, in the engine's own value;
+/// left out, they are photographs, as before the key existed.
+#[test]
+fn an_imagery_layers_pictures_are_the_engines() {
+    use tuile_core::raster::Pictures;
+    let read = |rest: &str| {
+        let text = format!(
+            "scene: 0\nlayers:\n  - {{ name: a, kind: imagery, from: {{ catalogue: x }}{rest} }}\n"
+        );
+        let document = from_yaml(&text).unwrap();
+        assert_eq!(from_json(&document.to_canonical_json()).unwrap(), document);
+        assert_eq!(from_yaml(&document.to_yaml()).unwrap(), document);
+        let pictures = document.compile().imagery[0].pictures;
+        (
+            Pictures::from(pictures.unwrap_or_default()),
+            document.to_canonical_json(),
+        )
+    };
+    assert_eq!(read(", pictures: reflectance").0, Pictures::Reflectance);
+    assert_eq!(read(", pictures: photograph").0, Pictures::Photograph);
+    let (left_out, written) = read("");
+    assert_eq!(left_out, Pictures::Photograph);
+    assert!(!written.contains("pictures"), "{written}");
+}
+
+/// A tileset says whether the ground under it is replaced or kept; left
+/// out, it is replaced, as before the key existed.
+#[test]
+fn a_tileset_replaces_the_ground_unless_it_keeps_it() {
+    use tuile_scene::TilesetGround;
+    let document = from_yaml(
+        "\
+scene: 0
+layers:
+  - { name: face, kind: tileset, from: { url: \"https://tiles.example/face/tileset.json\" }, ground: replaced }
+  - { name: trees, kind: tileset, from: { url: \"https://tiles.example/trees/tileset.json\" }, ground: kept }
+  - { name: city, kind: tileset, from: { catalogue: example.city } }
+",
+    )
+    .unwrap();
+    let scene = document.compile();
+    let grounds: Vec<_> = scene.tilesets.iter().map(|t| t.ground).collect();
+    assert_eq!(
+        grounds,
+        [
+            Some(TilesetGround::Replaced),
+            Some(TilesetGround::Kept),
+            None
+        ]
+    );
+    let replaces: Vec<bool> = scene.tilesets.iter().map(|t| t.replaces_ground()).collect();
+    assert_eq!(replaces, [true, false, true]);
+    // Both notations carry it.
+    assert_eq!(from_json(&document.to_canonical_json()).unwrap(), document);
+    assert_eq!(from_yaml(&document.to_yaml()).unwrap(), document);
+    assert!(document.to_canonical_json().contains(r#""ground":"kept""#));
+}
+
+/// Every document written before the key existed keeps its meaning: each
+/// of its tilesets replaces the ground under it.
+#[test]
+fn every_existing_tileset_still_replaces_the_ground() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut tilesets = 0;
+    for sub in ["examples", "shared"] {
+        for entry in std::fs::read_dir(format!("{dir}/{sub}")).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let document = match path.extension().and_then(|e| e.to_str()) {
+                Some("yaml") => from_yaml(&text),
+                Some("json") if !path.ends_with("digests.json") => from_json(&text),
+                _ => continue,
+            };
+            // The design's fragments are read where they are tested.
+            let Ok(document) = document else { continue };
+            for tileset in document.compile().tilesets {
+                assert_eq!(tileset.ground, None, "{}", path.display());
+                assert!(tileset.replaces_ground(), "{}", path.display());
+                tilesets += 1;
+            }
+        }
+    }
+    assert!(
+        tilesets >= 5,
+        "the fixtures' tilesets were read: {tilesets}"
+    );
 }

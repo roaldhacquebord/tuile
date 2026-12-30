@@ -512,6 +512,30 @@ mod tests {
 
     const TEMPLATE: &str = "kind = \"imagery\"\nreader = \"tile-template\"\ncrs = 3857\n";
 
+    /// A raster layer says what its pictures show, in a word a menu turns
+    /// into words; left out, it says nothing.
+    #[test]
+    fn a_raster_layer_says_what_it_depicts() {
+        use crate::entry::Depicts;
+        let entry = |extra: &str| {
+            let text = format!(
+                "schema_version = 1\n[[source]]\nid = \"example.one\"\nname = \"One\"\n\
+                 licence = \"CC0-1.0\"\nattribution = \"x\"\n{TEMPLATE}\
+                 template = \"https://t.example.org/{{z}}/{{x}}/{{y}}\"\n{extra}"
+            );
+            let loaded = read(&text);
+            assert!(loaded.refusals.is_empty(), "{:?}", loaded.refusals);
+            loaded.catalogue.sources()[0].depicts
+        };
+        for depicts in Depicts::ALL {
+            let said = entry(&format!("depicts = \"{}\"\n", depicts.word()));
+            assert_eq!(said, Some(depicts));
+        }
+        assert_eq!(entry(""), None);
+        assert_eq!(Depicts::AerialPhotograph.words(), "aerial photograph");
+        assert_eq!(Depicts::TopographicMap.words(), "topographic map");
+    }
+
     /// A credential is a name: a value, a token in the URL or in a
     /// parameter, or a name that is not one, is refused.
     #[test]
@@ -592,6 +616,141 @@ mod tests {
         assert_eq!(asset.field.as_deref(), Some("url"));
     }
 
+    const QUANTIZED: &str =
+        "kind = \"terrain\"\nreader = \"quantized-mesh\"\nurl = \"https://t.example.org/layer.json\"\n";
+    const DATUM_GRID: &str = "vertical_grid = { url = \"https://grids.example.org/datum.f32\", \
+         columns = 2, rows = 2, bbox = [2.0, 44.0, 6.0, 47.0], no_data = -88.888 }\n";
+
+    fn one_source(extra: &str) -> crate::entry::Source {
+        let text = format!(
+            "schema_version = 1\n[[source]]\nid = \"example.one\"\nname = \"One\"\nlicence = \"CC0-1.0\"\n\
+             attribution = \"x\"\n{extra}"
+        );
+        let loaded = read(&text);
+        assert!(loaded.refusals.is_empty(), "{:?}", loaded.refusals);
+        loaded.catalogue.get("example.one").expect("loaded").clone()
+    }
+
+    /// Serves a 2 × 2 grid of 50 m offsets at the one address it knows, and
+    /// counts what it is asked.
+    struct GridServer {
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl tuile_core::fetch::TileFetcher for GridServer {
+        async fn fetch(
+            &self,
+            url: &url::Url,
+        ) -> Result<bytes::Bytes, tuile_core::fetch::FetchError> {
+            self.asked.lock().unwrap().push(url.to_string());
+            if url.as_str() == "https://grids.example.org/datum.f32" {
+                Ok(bytes::Bytes::from(50f32.to_le_bytes().repeat(4)))
+            } else {
+                Err(tuile_core::fetch::FetchError::NotFound(url.clone()))
+            }
+        }
+    }
+
+    /// A terrain above a national datum gives its grid: a model is made of
+    /// it through the host's fetcher, the grid answering inside its box and
+    /// the world geoid outside. Its heights are still not ellipsoidal as
+    /// given, for a host that converts nothing.
+    #[test]
+    fn a_terrain_above_a_datum_is_made_ellipsoidal_by_its_grid() {
+        let source = one_source(&format!(
+            "{QUANTIZED}vertical_datum = \"EPSG:5720\"\n{DATUM_GRID}"
+        ));
+        let Ok(tuile_geoid::VerticalReference::Grid { epsg, source: grid }) =
+            source.vertical_reference()
+        else {
+            panic!("a grid: {:?}", source.vertical_reference())
+        };
+        assert_eq!((epsg, grid.columns, grid.rows), (5720, 2, 2));
+        assert_eq!(
+            (grid.west, grid.north, grid.no_data),
+            (2.0, 47.0, Some(-88.888))
+        );
+        assert!(source.ellipsoidal_heights().is_err());
+
+        let server = std::sync::Arc::new(GridServer {
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let model =
+            futures_executor::block_on(source.vertical_model(server.clone())).expect("model");
+        assert_eq!(server.asked.lock().unwrap().len(), 1);
+        assert!((model.ellipsoidal(3.0, 45.0, 1000.0) - 1050.0).abs() < 1e-9);
+        let world = tuile_geoid::WorldGeoid::new();
+        assert_eq!(model.offset(10.0, 45.0), world.undulation(10.0, 45.0));
+    }
+
+    /// EGM96 heights are made ellipsoidal with no grid and no download; a
+    /// datum given with no grid has no model, and says why.
+    #[test]
+    fn egm96_needs_no_grid_and_another_datum_does() {
+        let geoid = one_source(&format!("{QUANTIZED}vertical_datum = \"EPSG:5773\"\n"));
+        assert_eq!(
+            geoid.vertical_reference(),
+            Ok(tuile_geoid::VerticalReference::Egm96)
+        );
+        let server = std::sync::Arc::new(GridServer {
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let model =
+            futures_executor::block_on(geoid.vertical_model(server.clone())).expect("model");
+        assert!(server.asked.lock().unwrap().is_empty(), "nothing fetched");
+        // About 17 m at 0° 0° (NGA's test value nearby: 17.329 m).
+        assert!((model.offset(0.0, 0.0) - 17.2).abs() < 0.5);
+
+        let bare = one_source(&format!("{QUANTIZED}vertical_datum = \"EPSG:5720\"\n"));
+        let refused = bare.vertical_reference().unwrap_err();
+        assert!(refused.contains("vertical_grid"), "{refused}");
+        let flat = one_source(&format!("{QUANTIZED}vertical_datum = \"ellipsoid\"\n"));
+        assert_eq!(
+            flat.vertical_reference(),
+            Ok(tuile_geoid::VerticalReference::Ellipsoid)
+        );
+    }
+
+    /// A grid is given only above a datum that needs one, and described as
+    /// a grid can be: each refused by its field.
+    #[test]
+    fn a_vertical_grid_is_held_to_its_datum_and_its_layout() {
+        let cases = [
+            format!("{QUANTIZED}vertical_datum = \"ellipsoid\"\n{DATUM_GRID}"),
+            format!("{QUANTIZED}vertical_datum = \"EPSG:5773\"\n{DATUM_GRID}"),
+            format!(
+                "{QUANTIZED}vertical_datum = \"EPSG:5720\"\n{}",
+                DATUM_GRID.replace("columns = 2", "columns = 1")
+            ),
+            format!(
+                "{QUANTIZED}vertical_datum = \"EPSG:5720\"\n{}",
+                DATUM_GRID.replace("[2.0, 44.0", "[6.0, 44.0")
+            ),
+            // Dimensions whose bytes no address can count: refused when the
+            // catalogue is read, nothing fetched or allocated.
+            format!(
+                "{QUANTIZED}vertical_datum = \"EPSG:5720\"\n{}",
+                DATUM_GRID.replace("columns = 2", "columns = 9223372036854775807")
+            ),
+        ];
+        for extra in &cases {
+            assert_eq!(
+                refusal_of(extra).field.as_deref(),
+                Some("vertical_grid"),
+                "{extra}"
+            );
+        }
+        let badly = format!(
+            "{QUANTIZED}vertical_datum = \"EPSG:5720\"\n{}",
+            DATUM_GRID.replace("https://grids.example.org/datum.f32", "not a url")
+        );
+        assert_eq!(
+            refusal_of(&badly).field.as_deref(),
+            Some("vertical_grid.url")
+        );
+    }
+
     /// What the schema holds a source to, each refused by its field.
     #[test]
     fn each_field_is_held_to_the_schema() {
@@ -610,11 +769,286 @@ mod tests {
             ("kind = \"tileset\"\nreader = \"3d-tiles\"\nurl = \"https://t.example.org/t.json\"\nbbox = [10.0, 5.0, 20.0, 1.0]\n", "bbox"),
             ("kind = \"tileset\"\nreader = \"3d-tiles\"\nurl = \"https://t.example.org/t.json\"\nzoom = [5, 2]\n", "zoom"),
             ("kind = \"tileset\"\nreader = \"3d-tiles\"\nurl = \"https://t.example.org/t.json\"\nbody = \"pluto\"\n", "body"),
+            ("kind = \"tileset\"\nreader = \"3d-tiles\"\nurl = \"https://t.example.org/t.json\"\ndepicts = \"road-map\"\n", "depicts"),
+            ("kind = \"imagery\"\nreader = \"tile-template\"\ntemplate = \"https://t.example.org/{z}/{x}/{y}\"\ncrs = 3857\ndepicts = \"photo\"\n", "depicts"),
             ("kind = \"tileset\"\nreader = \"3d-tiles\"\nurl = \"https://t.example.org/t.json\"\npermissions = { may_store = \"maybe\" }\n", "permissions.may_store"),
             ("kind = \"tileset\"\nreader = \"3d-tiles\"\nurl = \"https://t.example.org/t.json\"\ncapture = { grain = \"vintage\", datetime = \"2023\", end_datetime = \"2024\", documented_by = \"https://example.org\" }\n", "capture.datetime"),
         ];
         for (extra, field) in cases {
             assert_eq!(refusal_of(extra).field.as_deref(), Some(field), "{extra}");
+        }
+    }
+
+    const SURVEY: &str = "kind = \"terrain\"\nreader = \"wms\"\nurl = \"https://m.example.org/wms\"\n\
+         service_version = \"1.3.0\"\nlayers = \"dtm\"\nformat = \"image/x-bil;bits=32\"\ncrs = 4326\n\
+         vertical_datum = \"EPSG:5773\"\n";
+
+    /// **A survey is read from a map service as floats**: its heights
+    /// drawn as 32-bit floats on the geographic grid, a no-data value its
+    /// holes. Anything else said of it is refused at its field.
+    #[test]
+    fn a_survey_is_read_from_a_map_service_as_floats() {
+        let survey = one_source(&format!(
+            "{SURVEY}elevation_encoding = \"float32\"\nelevation_no_data = -9999.0\n"
+        ));
+        assert_eq!(
+            survey.elevation_encoding,
+            Some(crate::entry::ElevationEncoding::Float32)
+        );
+        assert_eq!(survey.elevation_no_data, Some(-9999.0));
+        let cases: [(String, &str); 6] = [
+            (SURVEY.to_owned(), "elevation_encoding"),
+            (format!("{SURVEY}elevation_encoding = \"terrarium\"\n"), "elevation_encoding"),
+            (
+                format!("{}elevation_encoding = \"float32\"\n", SURVEY.replace("crs = 4326", "crs = 3857")),
+                "elevation_encoding",
+            ),
+            (
+                format!("{}elevation_encoding = \"float32\"\n", SURVEY.replace("x-bil;bits=32", "png")),
+                "elevation_encoding",
+            ),
+            (
+                "kind = \"terrain\"\nreader = \"tile-template\"\ntemplate = \"https://t.example.org/{z}/{x}/{y}\"\n\
+                 crs = 3857\nvertical_datum = \"ellipsoid\"\nelevation_encoding = \"float32\"\n"
+                    .to_owned(),
+                "elevation_encoding",
+            ),
+            (
+                "kind = \"terrain\"\nreader = \"tile-template\"\ntemplate = \"https://t.example.org/{z}/{x}/{y}\"\n\
+                 crs = 3857\nvertical_datum = \"ellipsoid\"\nelevation_encoding = \"terrarium\"\nelevation_no_data = 0.0\n"
+                    .to_owned(),
+                "elevation_no_data",
+            ),
+        ];
+        for (extra, field) in cases {
+            assert_eq!(refusal_of(&extra).field.as_deref(), Some(field), "{extra}");
+        }
+    }
+
+    const COVERAGE: &str =
+        "kind = \"terrain\"\nreader = \"wcs\"\nurl = \"https://c.example.org/wcs\"\n\
+         coverage = \"dtm\"\nformat = \"image/tiff\"\nvertical_datum = \"EPSG:5773\"\n";
+
+    /// **A survey is read from a coverage service**, in either version,
+    /// 2.0.1's axis labels its own or EPSG:4326's; anything else said of
+    /// it is refused at its field.
+    #[test]
+    fn a_survey_is_read_from_a_coverage_service() {
+        let survey = one_source(&format!(
+            "{COVERAGE}service_version = \"2.0.1\"\nscale_axis_labels = [\"j\", \"i\"]\n\
+             elevation_encoding = \"geotiff\"\nelevation_no_data = -9999.0\n"
+        ));
+        let crate::entry::Reader::Wcs(get) = &survey.reader else {
+            panic!("{:?}", survey.reader)
+        };
+        assert_eq!(get.coverage, "dtm");
+        assert_eq!(get.axes.latitude, "Lat");
+        assert_eq!(get.scale_axes.longitude, "i");
+        assert_eq!(
+            survey.elevation_encoding,
+            Some(crate::entry::ElevationEncoding::GeoTiff)
+        );
+        let cases: [(String, &str); 5] = [
+            (format!("{COVERAGE}service_version = \"2.0.1\"\n"), "elevation_encoding"),
+            (
+                format!("{COVERAGE}service_version = \"1.1.1\"\nelevation_encoding = \"geotiff\"\n"),
+                "service_version",
+            ),
+            (
+                format!(
+                    "{COVERAGE}service_version = \"1.0.0\"\naxis_labels = [\"y\", \"x\"]\n\
+                     elevation_encoding = \"geotiff\"\n"
+                ),
+                "axis_labels",
+            ),
+            (
+                format!("{}service_version = \"2.0.1\"\nelevation_encoding = \"geotiff\"\n", COVERAGE.replace("coverage = \"dtm\"\n", "")),
+                "coverage",
+            ),
+            (
+                format!("{COVERAGE}service_version = \"2.0.1\"\nelevation_encoding = \"geotiff\"\nlayers = \"a\"\n"),
+                "layers",
+            ),
+        ];
+        for (extra, field) in cases {
+            assert_eq!(refusal_of(&extra).field.as_deref(), Some(field), "{extra}");
+        }
+    }
+
+    /// **A coverage cut only on its projected grid is read there**, its
+    /// axes by the labels given; one on a grid not read here is listed with
+    /// what it needs.
+    #[test]
+    fn a_survey_is_read_from_a_coverage_on_a_projected_grid() {
+        let projected = |crs: u32| {
+            format!(
+                "{COVERAGE}service_version = \"2.0.1\"\naxis_labels = [\"N\", \"E\"]\ncrs = {crs}\n\
+                 elevation_encoding = \"geotiff\"\n"
+            )
+        };
+        let grid = |source: &crate::entry::Source| -> Vec<crate::entry::Need> {
+            source
+                .needs()
+                .into_iter()
+                .filter(|n| matches!(n, crate::entry::Need::ProjectedGrid(_)))
+                .collect()
+        };
+        let hessian = one_source(&projected(25832));
+        let crate::entry::Reader::Wcs(get) = &hessian.reader else {
+            panic!("{:?}", hessian.reader)
+        };
+        assert_eq!(get.crs, Some(25832));
+        assert_eq!(
+            (get.axes.latitude.as_str(), get.axes.longitude.as_str()),
+            ("N", "E")
+        );
+        assert!(grid(&hessian).is_empty());
+        let austrian = one_source(&projected(31287));
+        assert_eq!(grid(&austrian), [crate::entry::Need::ProjectedGrid(31287)]);
+        let centimetres = one_source(&format!("{}elevation_scale = 0.01\n", projected(25832)));
+        assert_eq!(centimetres.elevation_scale, Some(0.01));
+        for scale in ["0.0", "-1.0"] {
+            let loaded = read(&format!(
+                "schema_version = 1\n[[source]]\nid = \"example.one\"\nname = \"One\"\n\
+                 licence = \"CC0-1.0\"\nattribution = \"x\"\n{}elevation_scale = {scale}\n",
+                projected(25832)
+            ));
+            assert!(
+                format!("{:?}", loaded.refusals).contains("elevation_scale"),
+                "{:?}",
+                loaded.refusals
+            );
+        }
+        let geographic = one_source(&projected(4326));
+        let crate::entry::Reader::Wcs(get) = &geographic.reader else {
+            panic!("{:?}", geographic.reader)
+        };
+        assert_eq!(get.crs, None);
+    }
+
+    /// **A survey is read from its files named by their square**, with
+    /// `{year}` from the index it lists them in; a template without its
+    /// square, or naming a year without an index, is refused at its field.
+    #[test]
+    fn a_survey_is_read_from_files_named_by_their_square() {
+        let grid = |template: &str, extra: &str| {
+            format!(
+                "kind = \"terrain\"\nreader = \"file-grid\"\ntemplate = \"{template}\"\ncrs = 25832\n\
+                 square_size = 1000.0\nelevation_encoding = \"geotiff\"\nelevation_no_data = -9999.0\n\
+                 vertical_datum = \"ellipsoid\"\n{extra}"
+            )
+        };
+        let plain = one_source(&grid("https://f.example/dgm1/{e}_{n}.tif", ""));
+        let crate::entry::Reader::FileGrid {
+            crs,
+            square_m,
+            index,
+            ..
+        } = &plain.reader
+        else {
+            panic!("{:?}", plain.reader)
+        };
+        assert_eq!((*crs, *square_m, index.is_none()), (25832, 1000.0, true));
+        assert!(plain.needs().is_empty(), "{:?}", plain.needs());
+        let yearly = one_source(&grid(
+            "https://f.example/tif/dgm1_{e}_{n}_{year}.tif",
+            "url = \"https://f.example/tif/\"\n",
+        ));
+        assert!(matches!(
+            &yearly.reader,
+            crate::entry::Reader::FileGrid { index: Some(_), .. }
+        ));
+        let cases = [
+            (grid("https://f.example/dgm1/{e}.tif", ""), "template"),
+            (grid("https://f.example/{e}_{n}_{year}.tif", ""), "url"),
+            (
+                grid(
+                    "https://f.example/{e}_{n}.tif",
+                    "url = \"https://f.example/\"\n",
+                ),
+                "url",
+            ),
+            (
+                grid("https://f.example/{e}_{n}.tif", "").replace("square_size = 1000.0\n", ""),
+                "square_size",
+            ),
+        ];
+        for (text, field) in cases {
+            assert_eq!(refusal_of(&text).field.as_deref(), Some(field), "{text}");
+        }
+    }
+
+    /// **A survey is read from a STAC collection's files** on a projected
+    /// grid; one on a grid not read here is listed with what it needs.
+    #[test]
+    fn a_survey_is_read_from_a_stac_collections_files() {
+        let stac = |crs: u32| {
+            format!(
+                "kind = \"terrain\"\nreader = \"stac\"\nurl = \"https://s.example.org/collections/dtm/items\"\n\
+                 asset_suffix = \"_2_2056_5728.tif\"\ncrs = {crs}\nelevation_encoding = \"geotiff\"\n\
+                 elevation_no_data = -9999.0\nvertical_datum = \"ellipsoid\"\n"
+            )
+        };
+        let swiss = one_source(&stac(2056));
+        let crate::entry::Reader::Stac {
+            asset_suffix, crs, ..
+        } = &swiss.reader
+        else {
+            panic!("{:?}", swiss.reader)
+        };
+        assert_eq!((asset_suffix.as_str(), *crs), ("_2_2056_5728.tif", 2056));
+        assert!(swiss.needs().is_empty(), "{:?}", swiss.needs());
+        let austrian = one_source(&stac(31287));
+        assert_eq!(austrian.needs(), [crate::entry::Need::ProjectedGrid(31287)]);
+        let bare = stac(2056).replace("asset_suffix = \"_2_2056_5728.tif\"\n", "");
+        assert_eq!(refusal_of(&bare).field.as_deref(), Some("asset_suffix"));
+    }
+
+    /// A terrain made from height grids declares the steps along its tiles'
+    /// sides, by level and with its sample spacing; unstated, it declares
+    /// none and its reader's default applies. A quantized-mesh terrain's
+    /// tiles have their own vertices: it declares none.
+    #[test]
+    fn a_terrain_made_from_grids_declares_its_tiles_steps() {
+        const RELIEF: &str = "kind = \"terrain\"\nreader = \"tile-template\"\n\
+             template = \"https://t.example.org/{z}/{x}/{y}.png\"\ncrs = 3857\n\
+             elevation_encoding = \"terrarium\"\nvertical_datum = \"ellipsoid\"\n";
+        assert_eq!(one_source(RELIEF).tile_steps, None);
+        let every = one_source(&format!("{RELIEF}tile_steps = 128\n"));
+        let steps = every.tile_steps.expect("declared");
+        assert_eq!((steps.at(0), steps.at(20)), (128, 128));
+        let by_level = one_source(&format!(
+            "{RELIEF}tile_steps = {{ steps = 152, levels = [{{ from = 17, to = 18, steps = 200 }}], \
+             sample_spacing_m = 0.5 }}\n"
+        ));
+        let steps = by_level.tile_steps.expect("declared");
+        assert_eq!(steps.at(12), 152);
+        assert_eq!(steps.at(17), 200);
+        assert_eq!(steps.at(18), 152, "a level-18 tile holds 152 samples");
+        assert_eq!(steps.at(19), 76);
+        assert_eq!(steps.sample_spacing_m(), Some(0.5));
+        // A survey is made from grids too: its coverage's samples.
+        let survey = one_source(&format!(
+            "{COVERAGE}service_version = \"2.0.1\"\nelevation_encoding = \"geotiff\"\n\
+             tile_steps = {{ steps = 152, sample_spacing_m = 1.0 }}\n"
+        ));
+        assert_eq!(survey.tile_steps.expect("declared").at(12), 152);
+        for bad in [
+            format!("{RELIEF}tile_steps = 0\n"),
+            format!("{RELIEF}tile_steps = 1000\n"),
+            format!("{RELIEF}tile_steps = {{ sample_spacing_m = -2.0 }}\n"),
+            format!("{RELIEF}tile_steps = {{ levels = [{{ from = 9, to = 3, steps = 8 }}] }}\n"),
+            format!("{RELIEF}tile_steps = \"dense\"\n"),
+            format!("{QUANTIZED}vertical_datum = \"ellipsoid\"\ntile_steps = 128\n"),
+            "kind = \"imagery\"\nreader = \"tile-template\"\n\
+             template = \"https://t.example.org/{z}/{x}/{y}.png\"\ncrs = 3857\ntile_steps = 64\n"
+                .to_owned(),
+        ] {
+            assert_eq!(
+                refusal_of(&bad).field.as_deref(),
+                Some("tile_steps"),
+                "{bad}"
+            );
         }
     }
 

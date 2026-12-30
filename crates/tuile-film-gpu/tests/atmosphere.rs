@@ -351,7 +351,10 @@ fn a_night_side_beside_a_sunset_is_never_drawn_below_the_night_sky() {
     let ground = pixel(px, py);
     // The night sky at the frame's top left, drawn at its least.
     let sky = pixel(2, 2);
-    assert!(sky > 5.0, "the night sky is drawn: {sky}");
+    // At its least the night sky is the shown floor, a sixty-fourth of
+    // noon's by default (`CameraResponse::shown_floor`): about 4 of 255
+    // here, where black is nought.
+    assert!(sky > 2.0, "the night sky is drawn: {sky}");
     assert!(
         ground >= 0.5 * sky,
         "night ground {ground} under a night sky of {sky}: a black band"
@@ -405,6 +408,36 @@ fn a_frames_light_is_laid_over_the_ordered_look_never_the_last_frames() {
     film.set_light(light);
     assert_eq!(*film.lit(), first, "the second frame's look is the first's");
     assert!((first.exposure_ev - (0.5 - 2.0 * tuile_atmosphere::EXPOSURE_FOLLOWS)).abs() < 1e-6);
+}
+
+/// The look's compensation opens the film as a host's does each frame, and
+/// adds to it: a stop down either way is the same picture, darker than none.
+#[test]
+fn a_looks_compensation_is_a_hosts() {
+    let drawn = |stated: f32, hosts: f32| {
+        let mut film = film(Look {
+            compensation_ev: stated,
+            ..atmospheric(40.0)
+        })?;
+        let to_sun = sun_at(40.0).as_dvec3();
+        let mut illumination = ReferenceIllumination::provisional(to_sun, [1.0; 3], [0.5; 3]);
+        illumination.compensation_ev = hosts;
+        film.set_light(FrameLight::new(illumination, Default::default()));
+        let key = square(&mut film);
+        Some(draw(&mut film, true, &[key]))
+    };
+    let (Some(looks), Some(hosts), Some(half), Some(none)) = (
+        drawn(-1.0, 0.0),
+        drawn(0.0, -1.0),
+        drawn(-0.5, -0.5),
+        drawn(0.0, 0.0),
+    ) else {
+        return;
+    };
+    assert_eq!(looks, hosts);
+    assert_eq!(looks, half);
+    let (down, whole) = (at(&looks, 32, 24)[1], at(&none, 32, 24)[1]);
+    assert!(down < 0.85 * whole, "{down} against {whole}");
 }
 
 /// What the present pass makes of a linear radiance under `look`, as it

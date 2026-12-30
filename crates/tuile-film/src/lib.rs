@@ -3,16 +3,19 @@
 
 #![doc = include_str!("../README.md")]
 
+pub mod artifacts;
 mod camera;
 mod cursor;
 pub mod drape;
 pub mod from_store;
 pub mod ground;
 mod look;
+pub mod make;
 mod mesh;
 mod overlay;
+pub mod parts;
 mod ranges;
-mod slice;
+pub mod scene;
 pub mod smoothing;
 mod stereo;
 pub mod stitching;
@@ -25,11 +28,12 @@ pub use cursor::{
 pub use look::{FrameAir, FrameLight, Haze, HazeAt, Imagery, Look};
 pub use mesh::{texture, texture_of_span, Mesh};
 pub use overlay::{
-    OverlayBlend, OverlayCamera, OverlayDepth, OverlayEyes, OverlayMesh, OverlayShadow, Overlays,
+    extension_view, GroundedMesh, HeightReference, OverlayBlend, OverlayCamera, OverlayDepth,
+    OverlayEyes, OverlayMesh, OverlayShadow, Overlays, Picture, Placement, Placer,
     MIN_SHADOW_TEXELS,
 };
 pub use ranges::{block_plan, coalesce, file_reads, Fetch};
-pub use slice::slice;
+pub use scene::{Hosted, SceneFilm, SceneOverlays, SceneSource, SceneSources, SceneTileset};
 pub use stereo::{
     pack_i420, pack_rgba, Convergence, Eye, EyePair, Packing, Stereo, StereoError,
     DEFAULT_DIVERGENCE, MAX_DIVERGENCE,

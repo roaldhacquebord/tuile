@@ -46,6 +46,11 @@ pub enum RasterError {
     /// The tile is not here yet and is still being fetched: whoever asks
     /// again may find it. Not a failure of the tile: nobody said that it
     /// cannot be had.
+    ///
+    /// For a provider that knows it. No fetcher of this workspace produces
+    /// it yet: a fetch that ends on its own time limit, or on an origin's
+    /// answer that the tile is not ready, comes back as
+    /// [`RasterError::Fetch`], a failure.
     #[error("still under way: {0}")]
     UnderWay(String),
 }
@@ -327,10 +332,9 @@ impl TilingScheme {
         let texels_needed = target_texels.max(1.0);
         // texels across the rect at level L:
         //   frac * root_x * 2^L * tile_size
-        let ideal = (texels_needed / (frac * self.root_tiles_x as f64 * self.tile_size as f64))
-            .log2()
-            .ceil()
-            .max(0.0) as u32;
+        let across = frac * self.root_tiles_x as f64 * self.tile_size as f64;
+        // libm: a level of its own on one target would be another drape.
+        let ideal = libm::log2(texels_needed / across).ceil().max(0.0) as u32;
         ideal.min(self.maximum_level)
     }
 
@@ -937,6 +941,11 @@ pub fn imagery_slots(max_sampled_textures_per_stage: u32) -> u32 {
     imagery_slots_capped(max_sampled_textures_per_stage, USEFUL_IMAGERY_SLOTS)
 }
 
+/// The textures a tile binds beside its imagery in the ground's fragment
+/// stage: its own base colour and its sea texture. What
+/// [`imagery_slots_capped`] counts out of the stage before the imagery.
+pub const TILE_TEXTURES: u32 = 2;
+
 /// How many imagery slots to build a shader for, given what the device reports
 /// and the most the host is willing to pay for.
 ///
@@ -950,10 +959,8 @@ pub fn imagery_slots(max_sampled_textures_per_stage: u32) -> u32 {
 /// tile's own base colour, and its sea texture (the water mask and what a
 /// renderer derives from it).
 pub fn imagery_slots_capped(max_sampled_textures_per_stage: u32, cap: u32) -> u32 {
-    /// The tile's own base-colour texture and its sea texture share the stage.
-    const RESERVED: u32 = 2;
     max_sampled_textures_per_stage
-        .saturating_sub(RESERVED)
+        .saturating_sub(TILE_TEXTURES)
         .clamp(MIN_IMAGERY_SLOTS, cap.max(MIN_IMAGERY_SLOTS))
 }
 
@@ -1656,6 +1663,44 @@ pub enum Layer {
     Overlay,
 }
 
+/// What an imagery layer's pictures are of: whether the light is already in
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pictures {
+    /// Photographs, which carry the light and the shade of the day they
+    /// were taken: shaded as a look states of photographs, where it does.
+    #[default]
+    Photograph,
+    /// The ground's own colour, with no light in it: lit by the sky and the
+    /// sun on its own facing, whatever a look states of photographs.
+    Reflectance,
+}
+
+impl Pictures {
+    /// Each, by the name it is given in.
+    const NAMED: [(&'static str, Self); 2] = [
+        ("photograph", Self::Photograph),
+        ("reflectance", Self::Reflectance),
+    ];
+
+    /// The one named `text`, or `None`.
+    pub fn named(text: &str) -> Option<Self> {
+        Self::NAMED
+            .iter()
+            .find_map(|(name, pictures)| (*name == text).then_some(*pictures))
+    }
+
+    /// The name it is given in, by a scene document, a page and a
+    /// configuration file alike.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Photograph => "photograph",
+            Self::Reflectance => "reflectance",
+        }
+    }
+}
+
 /// The terms a provider's tiles come under, as data: what a store, a
 /// prefetcher and a scene validator read, so none of them has to know which
 /// provider it is looking at.
@@ -2072,25 +2117,49 @@ pub fn decode_imagery(
     stored: crate::texels::StoredPlan,
     tones: &[crate::tone::Tone],
 ) -> Result<DecodedTexture, RasterError> {
+    decode_imagery_judged(bytes, scheme, coord, stored, tones).map(|(tex, _)| tex)
+}
+
+/// [`decode_imagery`], and whether the tile as its origin sent it is entirely
+/// black ([`crate::empty_imagery::is_black_rgba8`]) — a provider's way of
+/// saying "no data here". Judged before any tone: a tone may make a tile that
+/// is not black (an open sea, toned dark) dark enough to look it. With no
+/// tones, judged on the texture returned, as before tones existed.
+pub fn decode_imagery_judged(
+    bytes: &[u8],
+    scheme: &TilingScheme,
+    coord: ImageryCoord,
+    stored: crate::texels::StoredPlan,
+    tones: &[crate::tone::Tone],
+) -> Result<(DecodedTexture, bool), RasterError> {
+    let is_black = |t: &DecodedTexture| t.rgba8().is_some_and(crate::empty_imagery::is_black_rgba8);
     if !crate::stored::is_ktx2(bytes) {
-        let decoded = match crate::indexed::decode(bytes, tones) {
-            Some(decoded) => decoded,
+        let (decoded, was_black) = match crate::indexed::decode(bytes, tones) {
+            Some((decoded, was_black)) => (decoded, Some(was_black)),
             None => {
                 let mut decoded = decode_image(bytes)?;
+                let mut was_black = None;
                 if let crate::texels::Texels::Rgba8 { pixels, .. } = &mut decoded.texels {
-                    crate::tone::apply(tones, pixels);
+                    if !tones.is_empty() {
+                        was_black = Some(crate::empty_imagery::is_black_rgba8(pixels));
+                        crate::tone::apply(tones, pixels);
+                    }
                 }
-                decoded
+                (decoded, was_black)
             }
         };
-        return Ok(reproject_tile_to_geographic(&decoded, scheme, coord).unwrap_or(decoded));
+        let tex = reproject_tile_to_geographic(&decoded, scheme, coord).unwrap_or(decoded);
+        let black = was_black.unwrap_or_else(|| is_black(&tex));
+        return Ok((tex, black));
     }
     let on_grid = scheme.projection == Projection::Geographic;
     let decoded = crate::stored::decode(bytes, on_grid, stored)?;
     if decoded.rgba8().is_none() {
-        return Ok(decoded);
+        return Ok((decoded, false));
     }
-    Ok(reproject_tile_to_geographic(&decoded, scheme, coord).unwrap_or(decoded))
+    let tex = reproject_tile_to_geographic(&decoded, scheme, coord).unwrap_or(decoded);
+    let black = is_black(&tex);
+    Ok((tex, black))
 }
 
 /// Upsamples one quadrant of a parent imagery texture back to a full tile —
@@ -2552,6 +2621,7 @@ mod tests {
             [([9; 3], 20), ([38; 3], 20)],
             &[(0, 20), (9, 20), (20, 200), (27, 200), (38, 20), (255, 20)],
         )
+        .expect("a tone")
     }
 
     #[test]

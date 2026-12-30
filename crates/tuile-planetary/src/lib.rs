@@ -175,22 +175,6 @@ fn coarse_floor(
     ancestor(floor)
 }
 
-/// Whether a decoded texture is entirely black — a provider's "no imagery"
-/// sent as a picture.
-///
-/// Every texel, as [`tuile_core::empty_imagery::is_black_rgba8`] says — the
-/// same test a store applies to the bytes before it writes or serves them.
-/// Scanning costs nothing on a real picture: the first texel that is not
-/// black ends it. A black tile is not draped: the ground stands on the tile
-/// above instead.
-///
-/// Read on RGBA8 only: block-compressed texels are encoded after this check
-/// ran on their pixels, and are never called black here.
-pub(crate) fn is_opaque_black(tex: &DecodedTexture) -> bool {
-    tex.rgba8()
-        .is_some_and(tuile_core::empty_imagery::is_black_rgba8)
-}
-
 /// The imagery tile one level up that covers `c`.
 fn parent_of(c: ImageryCoord) -> ImageryCoord {
     ImageryCoord {
@@ -603,9 +587,17 @@ pub struct GlobeOptions {
     /// The styles of map this host knows, and the greys it shows each in: a
     /// JPEG or PNG tile is given the tone whose marks most of its pixels
     /// have, as it is decoded. A tile with no mark, and one stored already
-    /// compressed, is drawn as it came. At most 255; empty by default, and
-    /// nothing changes.
-    pub tones: Arc<[tuile_core::tone::Tone]>,
+    /// compressed, is drawn as it came. At most
+    /// [`tuile_core::tone::MAX_TONES`], refused where they are stated
+    /// ([`tuile_core::tone::Tones::new`]); empty by default, and nothing
+    /// changes. Whether a tile is a provider's black "no data" is judged on
+    /// the tile as it came, before its tone.
+    ///
+    /// Marks are exact colours: a JPEG's compression seldom leaves one
+    /// exact, so in practice it is maps served as PNG that are toned. Each
+    /// tile picks its tone by its own pixels, so two neighbours may be
+    /// given different tones and differ at their seam.
+    pub tones: tuile_core::tone::Tones,
     /// Whether a terrain tile's normals are decoded and handed over with
     /// its mesh. True by default: a consumer that lights the ground needs
     /// them.
@@ -636,6 +628,12 @@ pub struct GlobeOptions {
     pub imagery_cache_tiles: usize,
     /// How many decoded terrain meshes the loader remembers. 512 by default.
     pub mesh_cache_tiles: usize,
+    /// How many times its ancestor's stated error a terrain tile not decoded
+    /// yet is allowed above and below its ancestor's height range
+    /// ([`TerrainTree::with_errors_allowed`]). The tree's default,
+    /// [`tuile_terrain::tree::ERRORS_ALLOWED`], unless a host states
+    /// otherwise.
+    pub terrain_errors_allowed: f64,
 }
 
 impl Default for GlobeOptions {
@@ -651,12 +649,13 @@ impl Default for GlobeOptions {
             imagery_by_stamp: false,
             imagery_plan: ImageryPlanHandle::default(),
             stored_imagery: tuile_core::texels::StoredPlan::default(),
-            tones: Arc::default(),
+            tones: tuile_core::tone::Tones::default(),
             decode_normals: true,
             substitute: None,
             night: None,
             imagery_cache_tiles: DEFAULT_CACHE_TILES,
             mesh_cache_tiles: DEFAULT_CACHE_TILES,
+            terrain_errors_allowed: tuile_terrain::tree::ERRORS_ALLOWED,
         }
     }
 }
@@ -1456,7 +1455,7 @@ impl<T: TerrainSource + 'static, I: ImageryProvider + 'static> PlanetaryLoader<T
                     coord: c,
                     stored: self.opts.imagery_plan.stored_or(self.opts.stored_imagery),
                     plan: self.opts.imagery_plan.get(),
-                    tones: Arc::clone(&self.opts.tones),
+                    tones: self.opts.tones.clone(),
                 };
                 let (tex, black) = offload::run_portable(off.as_ref(), job)
                     .await
@@ -1745,12 +1744,13 @@ impl<T: TerrainSource + 'static, I: ImageryProvider + 'static> PlanetaryLoader<T
     /// `L + offset`, clamped to what it serves.
     fn level_offset(&self, scheme: &raster::TilingScheme, lat: f64) -> i64 {
         let lat_factor = match scheme.projection {
-            raster::Projection::WebMercator => lat.cos(),
+            raster::Projection::WebMercator => libm::cos(lat),
             raster::Projection::Geographic => 1.0,
         };
         let level_zero = WGS84_A * std::f64::consts::TAU * lat_factor
             / (f64::from(scheme.tile_size) * scheme.root_tiles_x as f64);
-        (level_zero / self.texel_l0()).max(1e-12).log2().round() as i64
+        // libm, the same bits on every target: a pack's drapes hang on it.
+        libm::log2((level_zero / self.texel_l0()).max(1e-12)).round() as i64
     }
 
     /// The provider's level for the budget's imagery level `level` over a
@@ -2337,6 +2337,16 @@ impl<T: TerrainSource + 'static, I: ImageryProvider + 'static> TileLoader
         Ok(Loaded::Content(content))
     }
 
+    /// The grid the terrain source makes the tile's mesh of, as it declares
+    /// it ([`TerrainSource::vertices_per_side`]): what the budget counts
+    /// the tile at before it lands.
+    fn vertices_per_side(&self, id: TileId) -> Option<u32> {
+        let (z, x, y) = id.terrain_coord();
+        self.terrain
+            .vertices_per_side(TileCoord::new(z, x, y))
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
     /// The imagery that drapes a terrain tile: the provider's layer, and
     /// the night layer above it when there is one, each reaching as deep as
     /// its source serves over the tile's latitude and one drape can hold.
@@ -2611,7 +2621,8 @@ where
     let tree: Box<dyn TileTree> = Box::new(
         TerrainTree::with_availability(layer, Arc::clone(&availability))
             .with_max_level(deepest_useful)
-            .with_heights(Arc::clone(&heights)),
+            .with_heights(Arc::clone(&heights))
+            .with_errors_allowed(opts.terrain_errors_allowed),
     );
     let (cache, meshes) = (opts.imagery_cache(), opts.mesh_cache());
     let substitute = opts.substitute.clone().map(|s| SideLane::of(s.0, &opts));
@@ -3030,6 +3041,43 @@ mod tests {
     /// A terrain source that is never reached: `drape` does not touch it.
     struct NoTerrain;
 
+    /// **The terrain's allowance a host states reaches the globe's tree.**
+    /// A tile not decoded yet is bounded by its parent's decoded range,
+    /// widened by the allowance: the globe a host builds with a narrower one
+    /// bounds that tile tighter, its default is the tree's. Deep enough
+    /// (a parent at level 12, an error of some 19 m) that neither range
+    /// reaches the global one, which bounds every widening.
+    #[test]
+    fn the_terrain_allowance_a_host_states_reaches_the_globes_tree() {
+        assert_eq!(
+            GlobeOptions::default().terrain_errors_allowed,
+            tuile_terrain::tree::ERRORS_ALLOWED
+        );
+        let volume = |opts: GlobeOptions| {
+            let layer = LayerJson::from_slice(Revealing::LAYER.as_bytes()).expect("layer");
+            let imagery = CountingImagery(std::sync::atomic::AtomicUsize::new(0));
+            let (tree, _, heights, _) =
+                globe_with_provenance(NoTerrain, imagery, layer, opts, offload::inline());
+            heights.record_range(TileCoord::new(12, 2048, 1024), 0.0, 100.0);
+            format!(
+                "{:?}",
+                tree.properties(TileId::from_terrain(13, 4096, 2048))
+                    .bounding_volume
+            )
+        };
+        let default = volume(GlobeOptions::default());
+        let stated = GlobeOptions {
+            terrain_errors_allowed: tuile_terrain::tree::ERRORS_ALLOWED,
+            ..GlobeOptions::default()
+        };
+        assert_eq!(volume(stated), default, "the same allowance, the same tree");
+        let narrow = GlobeOptions {
+            terrain_errors_allowed: 2.0,
+            ..GlobeOptions::default()
+        };
+        assert_ne!(volume(narrow), default, "a narrower allowance is not heard");
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
     impl tuile_terrain::TerrainSource for NoTerrain {
         async fn fetch_tile(
@@ -3389,13 +3437,35 @@ mod tests {
     /// The tones of the options are the ones a tile is decoded with.
     #[test]
     fn decoded_imagery_is_in_the_hosts_tone() {
-        use tuile_core::tone::Tone;
+        use tuile_core::tone::{Tone, Tones};
         let mut loader = gated_loader(Arc::default());
-        loader.opts.tones = Arc::new([Tone::through([([40; 3], 16)], &[(0, 16), (255, 16)])]);
+        let tone = Tone::through([([40; 3], 16)], &[(0, 16), (255, 16)]).expect("a tone");
+        loader.opts.tones = Tones::new([tone]).expect("tones");
         let tex = futures_executor::block_on(loader.fetch_imagery(SHARED))
             .expect("a texture")
             .1;
         assert_eq!(tex.rgba8().expect("RGBA8")[..4], [16, 16, 16, 255]);
+    }
+
+    /// **A tile toned near black is not a provider's black "no data".** A
+    /// tone that shows a sea dark — down to a grey a black tile has — keeps
+    /// the tile itself: it is not counted black, nor drawn from its parent.
+    #[test]
+    fn a_tile_toned_near_black_is_kept() {
+        use tuile_core::empty_imagery::BLACK_LEVEL;
+        use tuile_core::tone::{Tone, Tones};
+        let mut loader = gated_loader(Arc::default());
+        let dark = BLACK_LEVEL - 1;
+        let tone = Tone::through([([40; 3], dark)], &[(0, dark), (255, dark)]).expect("a tone");
+        loader.opts.tones = Tones::new([tone]).expect("tones");
+        let (at, tex) =
+            futures_executor::block_on(loader.fetch_imagery(SHARED)).expect("a texture");
+        assert_eq!(at, SHARED, "drawn from another tile");
+        let pixels = tex.rgba8().expect("RGBA8");
+        assert!(
+            tuile_core::empty_imagery::is_black_rgba8(pixels),
+            "toned dark"
+        );
     }
 
     /// **The asker that fetches may be cancelled; the others are not left

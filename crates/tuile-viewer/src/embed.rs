@@ -224,6 +224,21 @@ pub struct ImageryChoice {
     /// a source not yet drawable — shown beside its name, greyed. `None`,
     /// the default, for a layer that can be chosen.
     pub note: Option<String>,
+    /// What its pictures are: photographs, the default, or the ground's own
+    /// colour.
+    pub pictures: tuile_wgpu::Pictures,
+    /// What the map shows, in words — "aerial photograph", "road map" —
+    /// said beside its name in the menu; `None`, the default, says nothing.
+    pub depicts: Option<String>,
+    /// The id of the catalogue entry that is this same map, fetched by
+    /// another route: that entry is not listed beside it, and what the entry
+    /// says of the map (`depicts`) is said of this layer. `None`, the
+    /// default, for a layer no catalogue entry repeats.
+    pub same_as: Option<String>,
+    /// Who publishes the map, as a person reads it — `IGN`, `Microsoft
+    /// Bing` — what a menu orders its layers by first.
+    /// `None`, the default, reads it from the attribution.
+    pub provider: Option<String>,
 }
 
 impl ImageryChoice {
@@ -231,6 +246,51 @@ impl ImageryChoice {
     pub fn can_be_chosen(&self) -> bool {
         self.note.is_none()
     }
+
+    /// Who publishes it, as the menu orders it: the provider said, or the
+    /// attribution without its copyright sign.
+    pub fn listed_provider(&self) -> String {
+        match &self.provider {
+            Some(provider) => provider.clone(),
+            None => {
+                let a = self.attribution.trim();
+                let a = a
+                    .strip_prefix('©')
+                    .or_else(|| a.strip_prefix("(c)"))
+                    .or_else(|| a.strip_prefix("(C)"))
+                    .unwrap_or(a);
+                a.trim().to_owned()
+            }
+        }
+    }
+
+    /// What the menu lists it as: its name, and what it shows where that is
+    /// said.
+    pub fn listed_title(&self) -> String {
+        match &self.depicts {
+            Some(depicts) => format!("{} · {depicts}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The order a menu lists `layers` in, as their indices: by provider, then
+/// by what the map shows, then by name, each alphabetically and in any case.
+/// One order for every menu — desktop, handheld, web, terminal.
+pub(crate) fn menu_order(layers: &[ImageryChoice]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..layers.len()).collect();
+    // What it shows: a layer that says nothing comes after those that do,
+    // under its provider.
+    let key = |l: &ImageryChoice| {
+        (
+            l.listed_provider().to_lowercase(),
+            l.depicts.is_none(),
+            l.depicts.as_deref().unwrap_or_default().to_lowercase(),
+            l.name.to_lowercase(),
+        )
+    };
+    order.sort_by_cached_key(|&i| key(&layers[i]));
+    order
 }
 
 /// A layer's substitute, as the host names it: an asset of its sources,
@@ -259,7 +319,34 @@ impl ImageryChoice {
             cache: format!("imagery-{key}"),
             substitute: None,
             note: None,
+            pictures: tuile_wgpu::Pictures::default(),
+            depicts: None,
+            same_as: None,
+            provider: None,
         }
+    }
+
+    /// The same layer, published by `provider` (see
+    /// [`ImageryChoice::provider`]).
+    #[must_use]
+    pub fn by(mut self, provider: &str) -> Self {
+        self.provider = Some(provider.to_owned());
+        self
+    }
+
+    /// The same layer, said to be the catalogue entry `id` by another
+    /// route (see [`ImageryChoice::same_as`]).
+    #[must_use]
+    pub fn same_map_as(mut self, id: &str) -> Self {
+        self.same_as = Some(id.to_owned());
+        self
+    }
+
+    /// The same layer, its pictures what `pictures` says.
+    #[must_use]
+    pub fn with_pictures(mut self, pictures: tuile_wgpu::Pictures) -> Self {
+        self.pictures = pictures;
+        self
     }
 
     /// The same layer, its far tiles draped from `substitute`.
@@ -343,6 +430,21 @@ pub trait ViewerHost: Send + Sync + 'static {
     /// The 3D Tiles tilesets on offer over the globe, each a switch that is
     /// off until the person turns it on. None by default.
     fn tilesets(&self) -> Vec<TilesetChoice> {
+        Vec::new()
+    }
+
+    /// The host's passes over the picture (`tuile_extension`), drawn in
+    /// this order over the scene. A pass may read the distance to what the
+    /// frame drew, except under WebGL2, which refuses it by name. None by
+    /// default.
+    fn extensions(&self) -> Vec<tuile_extension::Used> {
+        Vec::new()
+    }
+
+    /// The surveys laid over [`Self::terrain`] where they reach: a region's
+    /// finer relief, a national LiDAR survey's, each served in the tiles it
+    /// holds and the terrain everywhere else. None by default.
+    fn surveys(&self) -> Vec<TerrainChoice> {
         Vec::new()
     }
 

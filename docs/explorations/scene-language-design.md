@@ -451,6 +451,16 @@ camera: { use: my-rig, with: { stiffness: 0.8 }, subject: { series: flight } }
 - **A host that links Rust** may register a native implementation of the
   same interface under the same digest-named contract, for speed. It is the
   same interface: native code gets no more than a module does.
+- **Beyond these interfaces, a host may register an extension**
+  (`extensions.md`): statically linked code, named in a scene by an
+  identifier and a major version, that contributes geometry the engine
+  places and draws, or a **picture pass** — one WGSL function the engine
+  calls for each pixel, in a slot of the frame it owns, and composes over
+  the picture. That is more than a module gets, and only a host's linked
+  code gets it: a module never contributes a picture pass. The extension
+  records no GPU command, creates no GPU object and chooses no blend,
+  target or order; the engine owns the pass, the bindings, the composition,
+  the budget's bytes and the film's exactness.
 
 ### The extension interfaces
 
@@ -475,7 +485,10 @@ A `layer` module returns **geometry, not drawing**: the engine draws it,
 with its depth, its light, its budget and its precision rules. That is what
 keeps a custom layer correct on every host and inside the memory envelope,
 and it is the line this design holds: an author may replace what is
-computed, never how the engine draws or what it loads.
+computed, never how the engine draws or what it loads. The one widening is
+a host's extension picture pass (above, and `extensions.md`): it composes
+over the picture through a pass the engine owns, and still decides nothing
+of how the engine draws the rest or what it loads.
 
 ### Your own layer
 
@@ -967,7 +980,7 @@ and what it may depend on.
 
 | kind | draws | per-feature properties (expressions over `get`) |
 |---|---|---|
-| `imagery` | a raster source on the ground | — |
+| `imagery` | a raster source on the ground; `pictures` says whether they are a `photograph` (the default: the light of its day is in it) or a `reflectance` (the ground's own colour) | — |
 | `sea` | the water's surface where the ground is sea | — |
 | `tileset` | a 3D Tiles source | — |
 | `path` | lines along positions; a ribbon when it has a width in metres | colour, width; `extrude`: a vertical surface from the line down to the ground or to a height, as KML's extruded lines |
@@ -1135,7 +1148,7 @@ camera:
       planned: { use: orbit, with: { about: { ref: summit }, radius_m: 1200, turns: 1, over_s: 20 } }
       until: { tap: continue, after_s: 20 }
     - follow: { subject: { series: flight }, pitch_deg: 25, distance_m: 400 }
-  clear: { clearance_m: 60 }               # holds for every span, a hand's included
+  clear: { clearance_m: 60, level: 12 }    # holds for every span, a hand's included
   blend_s: 2                               # how one span hands over to the next
 ```
 
@@ -1148,6 +1161,21 @@ A pose expression of time, as the proposal describes: `follow`, `look_at`,
   `{ frame: [flight, summit] }`: the eye and the distance that hold named
   things in the picture, with a margin in lines. An author who does not
   think in metres writes a shot this way.
+- **A heading may be the way travelled.** `heading_deg: { course: { of: {
+  ref: walk }, over_m: 600 } }` is the direction a timed line is travelled
+  in, read over so many metres of the line, half behind the place and half
+  ahead: the longer, the gentler it turns. It is a function of the place, so
+  it stands still through a dwell and does not depend on the pace. Without
+  `over_m` it is the segment's, and changes at once at each point.
+- **A turn goes on from where the last span ended.** In a span of `then`, a
+  `turn` with no `from_deg` starts from the heading the span before ends
+  with, read once when the scene is compiled.
+- **`clear` reads its ground once.** The ground is the terrain source's at
+  the stated `level`, along the eye's own path, before anything is played or
+  baked. The raise is then a continuous function of the shown second between
+  two cuts, the same in a window and in a film; relief that arrives finer
+  later never moves the eye. `smooth_s` is the time constant of the smooth
+  curve never under it; left out, the eye follows the ground as it is.
 - **Shots are parts.** `orbit`, `fly-along`, `reveal`, `top-down` ship as a
   library document (section 5), written in the language itself.
 
@@ -1247,7 +1275,7 @@ cameras).
 ```yaml
 camera:
   then: [ … ]
-  clear:         { clearance_m: 60 }
+  clear:         { clearance_m: 60, level: 12 }
   keep_visible:  { subject: { series: flight } }
   keep_in_zone:  { subject: { series: flight }, zone: { left: 0.2, right: 0.8, top: 0.15, bottom: 0.7 } }
 ```
@@ -1501,7 +1529,7 @@ else is public to it.
 | call path functions and assemble a camera | a camera expression; a missing operator is added to the algebra |
 | build a view state, a traversal, a selection | nothing: the player's work |
 | read the frame's light or air to restyle its own drawing | `lit` and `air` on a layer |
-| register a drawing callback that reaches the renderer | a `layer` module or traced layer that returns geometry (section 5b) |
+| register a drawing callback that reaches the renderer | a `layer` module or traced layer that returns geometry (section 5b), or a host's extension whose geometry or picture pass the engine draws (`extensions.md`) |
 | hand the film its own order of what enters each frame | a scene, sampled |
 
 An author's own code is not a way around this. It comes by the three
@@ -1510,9 +1538,11 @@ traced function is the algebra, sampled data is data, and a module is
 called with the language's values and returns them. A custom layer returns
 geometry and the engine draws it. What a host may not do is draw by itself
 inside the engine's frame, read the engine's internals, or decide what is
-loaded.
+loaded. A host's extension does none of the three: its geometry is drawn by
+the engine, and its picture pass is a function the engine calls inside a
+pass it owns (the fence below).
 
-### The one exception, and its fence
+### The exceptions, and their fences
 
 `beside` (section 8) lets a browser page's own layer framework draw at a
 place in the order. It exists for interoperation with existing web
@@ -1520,6 +1550,20 @@ visualisations, it is a browser capability a document must declare in
 `needs`, and it gives that framework a view and a depth — not the engine's
 internals. A film, a phone and a headset do not have it, so a scene that
 must play everywhere cannot depend on it.
+
+A host's extension (`extensions.md`) is the second door, fenced
+differently: it runs inside the engine on every host, film included, and
+is declared in the document like everything else (in `define`, used as a
+layer of `kind: extension`), so a host that lacks it refuses the scene and
+names it. What it may contribute is a closed list — geometry the engine
+places and draws, and a picture pass: one WGSL function under a stated
+profile, which the engine checks when the extension is registered, calls
+for each pixel in a slot it owns (after what stands in the air, before what
+is over it, before the local tone), and composes over the picture. It
+records no GPU command, creates no GPU object, binds nothing, writes no
+depth, reads no internals and decides nothing of what is loaded; every byte
+it uses is the engine's to create and to charge, and a film fails a frame
+on which it is not ready.
 
 ### How it is enforced
 

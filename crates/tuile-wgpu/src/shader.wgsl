@@ -5,11 +5,13 @@
 
 struct ViewUniform {
     view_proj: mat4x4f,
-    // xyz = direction the light travels (normalized), w unused.
+    // xyz = direction the light travels (normalized); w = the sine of the
+    // twilight's depth when the ground's own day and night are stated
+    // (`DayNight`), 0 otherwise.
     sun_dir: vec4f,
-    // x = ambient amount, or the brightness by night when w is above 0;
-    // y = the diagnostic view; z = the tiles' outlines; w = the brightness
-    // by day.
+    // x = ambient amount, or the brightness by night when the ground's own
+    // day and night are stated; y = the diagnostic view; z = the tiles'
+    // outlines; w = the brightness by day when they are stated.
     params: vec4f,
     // Aerial perspective. Mirrors tuile_atmosphere::AerialPerspective field for
     // field; that crate owns the physics, this only spends it.
@@ -17,8 +19,55 @@ struct ViewUniform {
     // side has always had: `AerialPerspective` is a struct there too, and the
     // layout is unchanged — five `vec4f` at the same offsets.
     air: Air,
+    // How a steep face's imagery is read (`SteepFaces::uniform`, which says
+    // what each number is for): x and y = the cosines of the slopes the
+    // change starts and is whole at, z = the mip levels it is read coarser
+    // by, w = the grain's share of the brightness.
+    steep: vec4f,
+    // x, y = how many of the grain's coarse and fine cells a
+    // `GROUND_PERIOD_M` holds: whole numbers, so that it has no seam. z = the
+    // metres of ground one reading of a steep face covers at the least, w =
+    // how far its own relief turns it from the light; 0 for neither.
+    steep_cells: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: ViewUniform;
+
+// The sun's views of the frame (`tuile_core::sun_map::SunView`), the finest
+// first: each the orthographic projection its map was drawn through, from
+// the render origin, and what the map is — `shape`: x a texel of it on the
+// ground, in metres; y the metres from its near plane to its far one; z how
+// far from the origin its shadows reach, in metres. And for all of them,
+// `shadow`: x how much of the sun a shadow takes, 0 for no shadows at all;
+// y how many maps there are; z their side, in texels. Then how a photograph
+// is shaded, where a look states it (`tuile_atmosphere::PhotoShade`,
+// `PhotoUniform` on the Rust side): photo.x 1 where stated, 0 where not —
+// and nothing of it is read then.
+struct SunMapView {
+    view_proj: mat4x4f,
+    shape: vec4f,
+}
+struct SunMap {
+    maps: array<SunMapView, /*SUN_MAPS*/>,
+    shadow: vec4f,
+    photo: vec4f,
+    photo_tint: vec4f,
+    photo_band: vec4f,
+}
+@group(0) @binding(2) var<uniform> sun_map: SunMap;
+// The maps, one a layer, and their comparison, where the stage has a unit for
+// them (`context::shadow_unit`); none where it has not.
+//#SHADOW_BINDINGS
+//#PAINT_BINDINGS
+
+// One comparison against the sun's map `i`: 1 where nothing in it at `uv` is
+// nearer the sun than `depth`. Always 1 on a stage without the maps.
+fn shadow_compare(i: u32, uv: vec2f, depth: f32) -> f32 {
+    //#SHADOW_COMPARE
+}
+
+// The one view the sun's pass is drawing, in that pass's own group: it
+// cannot bind the maps it is drawing into.
+@group(0) @binding(5) var<uniform> sun_pass: mat4x4f;
 
 // How many rows of strips a tile carries for one state of its stitching, and
 // how far into the tile a correction reaches: both set from the Rust side
@@ -176,7 +225,9 @@ struct MaterialUniform {
     levels: vec4f,
     // Where the sea texture sits in the tile's uv square — `offset.xy`,
     // `scale.xy`: the uv transform the tile wears its sea's drape through,
-    // the identity for a drape of its own (see `sea_uv`).
+    // the identity for a drape of its own (see `sea_uv`). `flags.z` is 1
+    // where that texture was derived and carries its gain level
+    // (`sea_bottom`).
     sea_place: vec4f,
 }
 @group(2) @binding(0) var<uniform> material: MaterialUniform;
@@ -224,6 +275,22 @@ struct VsOut {
     @location(3) height: f32,
     // Where it is in the opening a surface leaves in the ground.
     @location(4) opening: vec4f,
+    // Where the fragment is on the ground itself, modulo `GROUND_PERIOD_M`
+    // on each ECEF axis: the same place whatever the render origin, for
+    // what is drawn fixed to the ground (a steep face's grain).
+    @location(5) fixed: vec3f,
+}
+
+// `prepare::GROUND_PERIOD_M`, and the lattice step it is counted in
+// (`tuile_core::stitch::LATTICE`).
+const GROUND_PERIOD_M: f32 = 4096.0;
+const GROUND_LATTICE_M: f32 = 4.0;
+
+/// The lattice point the tile's model is placed against, modulo
+/// `GROUND_PERIOD_M` (`prepare::ground_anchor`, in the fine row's `w`).
+fn ground_anchor() -> vec3f {
+    let a = bitcast<u32>(tile.fine.w);
+    return vec3f(f32(a & 1023u), f32((a >> 10u) & 1023u), f32((a >> 20u) & 1023u)) * GROUND_LATTICE_M;
 }
 
 @vertex
@@ -233,8 +300,10 @@ fn vs_main(in: VsIn) -> VsOut {
     // origin: a point two tiles share is the same bits from both.
     let own = stitched(in.position, in.uv);
     out.opening = opening_at(own);
-    let world = vec4f((tile.model * vec4f(own, 1.0)).xyz + tile.fine.xyz, 1.0);
+    let placed = (tile.model * vec4f(own, 1.0)).xyz;
+    let world = vec4f(placed + tile.fine.xyz, 1.0);
     out.clip = view.view_proj * world;
+    out.fixed = placed + ground_anchor();
     out.normal = (tile.model * vec4f(unfolded_normal(in.normal), 0.0)).xyz;
     out.uv = in.uv;
     out.world = world.xyz;
@@ -253,9 +322,122 @@ fn vs_main(in: VsIn) -> VsOut {
     }
     return out;
 }
-/// thing left behind.
+
+struct SunOut {
+    @builtin(position) clip: vec4f,
+    @location(0) opening: vec4f,
+}
+
+// The same vertex, through the sun's view: what the sun's map is drawn
+// with. Stitched as the frame draws it, so that the shadow a tile casts is
+// the tile's own edge. Depth is clamped at the near plane rather than
+// clipped: ground between the sun and the map's near plane still casts.
+@vertex
+fn vs_sun(in: VsIn) -> SunOut {
+    var out: SunOut;
+    let own = stitched(in.position, in.uv);
+    out.opening = opening_at(own);
+    out.clip = sun_pass * vec4f((tile.model * vec4f(own, 1.0)).xyz + tile.fine.xyz, 1.0);
+    out.clip.z = max(out.clip.z, 0.0);
+    return out;
+}
+
+// Ground cut where a surface stands in its place is not there to cast.
+@fragment
+fn fs_sun(in: SunOut) {
+    if (cut_open(in.opening)) { discard; }
+}
+
+// The sun's half width, as the tangent of the angle: a caster's shadow is
+// soft over this share of its distance, each side of its edge.
+const SUN_HALF_WIDTH: f32 = 0.00465;
+// The widest softness read, in texels of a map: past it the samples would
+// stand apart.
+const PENUMBRA_MOST: f32 = 10.0;
+// And the least: a texel's own square is not seen in the edge.
+const PENUMBRA_LEAST: f32 = 1.25;
+// How far from the edge of a map it hands over to the next, a share of its
+// side.
+const SUN_MAP_HANDOVER: f32 = 0.04;
+const SUN_TAPS: u32 = 16u;
+
+// The `i`th of `n` places spread evenly over a unit disk: a golden angle
+// from one to the next.
+fn sun_tap(i: u32, n: u32) -> vec2f {
+    let r = sqrt((f32(i) + 0.5) / f32(n));
+    let a = f32(i) * 2.399963;
+    return r * vec2f(cos(a), sin(a));
+}
+
+/*SUN_BLOCKER*/
+
+// How much of the sun reaches a point through map `i`, whose place on it is
+// `uv` and depth `z`, `n_uvz` how these move for a metre along its normal.
+//
+// The edge is as soft as the sun is wide at the distance of what casts it:
+// crisp at the foot of a wall, metres across at the end of a summit's
+// shadow. The point is moved off its surface by as much as the samples
+// spread, so that ground does not shade itself across them.
+fn sunlit_by(i: u32, uv: vec2f, z: f32, n_uvz: vec3f) -> f32 {
+    let shape = sun_map.maps[i].shape;
+    let texel = 1.0 / sun_map.shadow.z;
+    let near = uv + n_uvz.xy * (2.0 * shape.x);
+    let near_z = z + n_uvz.z * (2.0 * shape.x);
+    let soft = clamp(sun_blocker(i, near, near_z, shape) * SUN_HALF_WIDTH / shape.x, PENUMBRA_LEAST, PENUMBRA_MOST);
+    let off = (1.0 + soft) * shape.x;
+    let at = uv + n_uvz.xy * off;
+    let at_z = z + n_uvz.z * off;
+    var lit = 0.0;
+    for (var k = 0u; k < SUN_TAPS; k++) {
+        lit += shadow_compare(i, at + sun_tap(k, SUN_TAPS) * soft * texel, at_z);
+    }
+    return lit / f32(SUN_TAPS);
+}
+
+// Where `p`, from the render origin, falls on map `i`: its place (xy) and its
+// depth (z).
+fn sun_map_place(p: vec3f, i: u32) -> vec3f {
+    let at = sun_map.maps[i].view_proj * vec4f(p, 1.0);
+    return vec3f(vec2f(at.x, -at.y) * 0.5 + 0.5, at.z);
+}
+
+fn sun_map_holds(at: vec3f) -> bool {
+    return all(at.xy > vec2f(0.0)) && all(at.xy < vec2f(1.0)) && at.z > 0.0 && at.z < 1.0;
+}
+
+// How much of the sun reaches `p` (from the render origin, its normal `n`):
+// 1 where nothing in the sun's maps is nearer the sun. Read from the finest
+// map that holds it, handing over to the next towards its edge. What no map
+// holds is lit: beyond them nothing is known to stand before the sun, and
+// unknown is never dark.
+fn sunlit(p: vec3f, n: vec3f) -> f32 {
+    var lit = 0.0;
+    var left = 1.0;
+    let count = u32(sun_map.shadow.y);
+    for (var i = 0u; i < count; i++) {
+        let at = sun_map_place(p, i);
+        if (!sun_map_holds(at)) { continue; }
+        let view = sun_map.maps[i].view_proj;
+        let along = (view * vec4f(n, 0.0)).xyz * vec3f(0.5, -0.5, 1.0);
+        let inside = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y));
+        var share = smoothstep(0.0, SUN_MAP_HANDOVER, inside);
+        // Towards where they stop, shadows fade: no line across the ground
+        // where the last map ends.
+        if (i + 1u == count) {
+            let reach = sun_map.maps[i].shape.z;
+            share *= 1.0 - smoothstep(0.8 * reach, reach, length(p));
+        }
+        if (share <= 0.0) { continue; }
+        lit += left * share * sunlit_by(i, at.xy, at.z, along);
+        left *= 1.0 - share;
+        if (left < 0.004) { break; }
+    }
+    return lit + left;
+}
+
+// One imagery slot laid over what is there (`blend_layer_biased`).
 fn layer(dst: vec4f, tex: texture_2d<f32>, uv: vec2f, slot: u32) -> vec4f {
-    return blend_layer(
+    return blend_layer_biased(
         dst,
         tex,
         base_samp,
@@ -265,11 +447,103 @@ fn layer(dst: vec4f, tex: texture_2d<f32>, uv: vec2f, slot: u32) -> vec4f {
         // The slot's crossfade weight: 1 but for a drape fading in over
         // the one it replaces (`tuile_core::raster::opacity_table`).
         imagery.fade[slot / 4u][slot % 4u],
+        steep_bias,
     );
 }
 
-/// sin(6°): between day and night, from sunset to the sun six degrees down.
-const TWILIGHT: f32 = 0.10452846;
+// The imagery's mip bias for this fragment (`steepness`), set before the
+// layers are read.
+var<private> steep_bias: f32 = 0.0;
+
+// How many times finer than a pixel's wide side the imagery is read at the
+// most (`context::ANISOTROPY`, the sampler's).
+const ANISOTROPY: f32 = /*ANISOTROPY*/;
+
+/// How steep a face is, 0 (up to the slope the change starts at) to 1 (the
+/// one it is whole at, and steeper), from its normal and the local vertical.
+fn steepness(n: vec3f, up: vec3f) -> f32 {
+    return 1.0 - smoothstep(view.steep.y, view.steep.x, abs(dot(n, up)));
+}
+
+/// The mip levels coarser at which one reading of the imagery covers `metres`
+/// of ground, for a pixel whose sides on the face are `across` and `down`.
+/// What it covers without them is the narrow side of the pixel laid on the
+/// imagery, which is level: an anisotropic sampler reads as finely as that
+/// side, and on a cliff it is a sliver.
+fn blur_over(metres: f32, across: vec3f, down: vec3f, up: vec3f) -> f32 {
+    if (metres <= 0.0) { return 0.0; }
+    let a = across - up * dot(across, up);
+    let b = down - up * dot(down, up);
+    let wide = max(max(length(a), length(b)), 1e-4);
+    let narrow = max(length(cross(a, b)) / wide, wide / ANISOTROPY);
+    return max(log2(metres / narrow), 0.0);
+}
+
+/// 0..1 for an integer cell, wrapped on `cells` a side.
+fn grain_hash(cell: vec3f, cells: f32) -> f32 {
+    let w = cell - cells * floor(cell / cells);
+    let h = vec3u(w) * vec3u(1597334677u, 3812015801u, 2798796415u);
+    var n = h.x ^ h.y ^ h.z;
+    n = (n ^ (n >> 15u)) * 2246822519u;
+    n = n ^ (n >> 13u);
+    return f32(n) / 4294967295.0;
+}
+
+/// Value noise at a ground place `p` (`VsOut::fixed`), `cells` of them to a
+/// `GROUND_PERIOD_M` and seamless over it: its slope along each axis, a cell,
+/// and in `w` its value in -1..1.
+fn grain_at(p: vec3f, cells: f32) -> vec4f {
+    let c = p * (cells / GROUND_PERIOD_M);
+    let i = floor(c);
+    let f = c - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+    let a = grain_hash(i, cells);
+    let b = grain_hash(i + vec3f(1.0, 0.0, 0.0), cells);
+    let d = grain_hash(i + vec3f(0.0, 1.0, 0.0), cells);
+    let e = grain_hash(i + vec3f(1.0, 1.0, 0.0), cells);
+    let g = grain_hash(i + vec3f(0.0, 0.0, 1.0), cells);
+    let h = grain_hash(i + vec3f(1.0, 0.0, 1.0), cells);
+    let k = grain_hash(i + vec3f(0.0, 1.0, 1.0), cells);
+    let l = grain_hash(i + vec3f(1.0, 1.0, 1.0), cells);
+    let low = vec2f(mix(mix(a, b, u.x), mix(d, e, u.x), u.y), mix(mix(g, h, u.x), mix(k, l, u.x), u.y));
+    let along_x = mix(mix(b - a, e - d, u.y), mix(h - g, l - k, u.y), u.z);
+    let along_y = mix(mix(d - a, e - b, u.x), mix(k - g, l - h, u.x), u.z);
+    return vec4f(2.0 * du * vec3f(along_x, along_y, low.y - low.x), mix(low.x, low.y, u.z) * 2.0 - 1.0);
+}
+
+/// A steep face's grain at `p`, about -1..1: the fine cells at half the
+/// weight of the coarse.
+fn grain(p: vec3f) -> f32 {
+    return (grain_at(p, view.steep_cells.x).w + 0.5 * grain_at(p, view.steep_cells.y).w) / 1.5;
+}
+
+/// The slope of a steep face's own relief at `p`, seen by a pixel `fp` metres
+/// wide: the same cells, folded at zero, which makes blocks between sharp
+/// creases, as rock breaks, and not the round bumps of the noise itself. A
+/// cell the pixel is as wide as is left out before it shimmers.
+fn grain_slope(p: vec3f, fp: f32) -> vec3f {
+    var slope = vec3f(0.0);
+    for (var i = 0; i < 2; i++) {
+        let cells = view.steep_cells[i];
+        let g = grain_at(p, cells);
+        let seen = 1.0 - smoothstep(0.2, 0.6, fp * cells / GROUND_PERIOD_M);
+        slope += g.xyz * sign(g.w) * seen * select(0.5, 1.0, i == 0);
+    }
+    return slope / 1.5;
+}
+
+// The mip bias the imagery is read with here: coarser under the water
+// (`sea_bed_bias`), where the tile wears a sea derived and the frame
+// states a sea; the imagery as it is everywhere else. `fp` the metres a
+// pixel covers on the ground.
+fn sea_bed_bias_at(uv: vec2f, fp: f32) -> f32 {
+    if (material.flags.z < 0.5 || sea.anchor.w == 0.0) { return 0.0; }
+    let at = sea_uv(uv);
+    let a = textureSampleLevel(sea_tex, base_samp, at, 0.0).a;
+    let beach = textureSampleLevel(sea_tex, base_samp, at, 1.0).a;
+    return sea_bed_bias(a, beach, fp);
+}
 
 /// Diagnostic views, selected by `view.params.y`. Zero is the real picture.
 ///
@@ -388,6 +662,66 @@ fn outlined(colour: vec3f, uv: vec2f, d: vec2f) -> vec3f {
 // that saw no imagery.
 const DIAGNOSTIC_SEA: f32 = 7.0;
 
+// The sun's map as the ground reads it: how much of the sun reaches the
+// fragment, black none to white all; red where the fragment falls outside
+// the map, blue where the frame has no map. Faces turned from the sun,
+// which the map never darkens further, are tinted. The instrument for a
+// shadow that is not there, or one that should not be.
+const DIAGNOSTIC_SHADOW: f32 = 8.0;
+
+// A photograph draped as imagery, shaded rather than lit a second time,
+// where a look states it (`tuile_atmosphere::PhotoShade`, read from
+// `sun_map.photo*`): its own picture under a reference light — the sky and
+// the sun on ground turned at least `reference_facing` towards it — and of
+// that light what is left where it stands: all of a cast shadow
+// (`sun_share`), and `own_facing` of its own facing, for the photograph
+// carries its day's relief already. Never read without the statement:
+// the imagery is then `ground_seen_through`, as it always was.
+fn photo_seen_through(
+    base: vec3f, ground: vec3f, facing: vec3f, ambient: vec3f, sun_share: f32,
+    veil_in: vec3f, through: vec3f,
+) -> vec3f {
+    let own_facing = sun_map.photo.y;
+    let most_gain = sun_map.photo.z;
+    let reference_facing = sun_map.photo.w;
+    let shade_tint = sun_map.photo_tint.x;
+    let sunlit_tint = sun_map.photo_tint.y;
+    let light_colour = sun_map.photo_tint.z;
+    let terminator = sun_map.photo_tint.w;
+    let lights = lights_at(ground);
+    let up = normalize(ground - atmosphere.centre.xyz);
+    let luma = vec3f(0.2126, 0.7152, 0.0722);
+    let toward = max(max(dot(up, atmosphere.sun.xyz), 0.0), reference_facing);
+    let sky_level = ground_light_of(lights, up, ambient, 0.0);
+    let sky_facing = ground_light_of(lights, facing, ambient, 0.0);
+    let beams = lights.sun * toward;
+    let reference = sky_level + beams;
+    let facing_sun = max(dot(facing, atmosphere.sun.xyz), 0.0);
+    // Ground turned away from the sun is in its own shadow, whatever the
+    // map says of what stands before it.
+    let flat = sky_level + beams * (sun_share * smoothstep(0.0, max(terminator, 1e-6), facing_sun));
+    let slope = sky_facing + lights.sun * (facing_sun * sun_share);
+    let own = mix(flat, slope, own_facing);
+    var left = own / max(reference, vec3f(1e-30));
+    let most = dot(left, luma);
+    if (most > most_gain) { left *= most_gain / most; }
+    // The shade takes `shade_tint` of the sky's colour; ground the sun
+    // lights more than the reference `sunlit_tint` of the sun's: a camera's
+    // highlights go to white, not to the sun's yellow.
+    let gained = dot(left, luma);
+    let shade = mix(
+        vec3f(gained), left,
+        mix(shade_tint, sunlit_tint, smoothstep(sun_map.photo_band.x, sun_map.photo_band.y, gained)),
+    );
+    // `light_colour` of the light's own colour: a low sun warms the
+    // picture without dyeing it.
+    let light = mix(vec3f(dot(reference, luma)), reference, light_colour);
+    return through_the_air(
+        baked_light(base, light, beams) * shade,
+        base, lights, up, ambient, veil_in, through,
+    );
+}
+
 // The sea where the tile's sea texture says the ground is water: its
 // surface drawn in the imagery's place, by `tuile_sea`'s one
 // implementation, and no more than the imagery where the texture says
@@ -401,11 +735,42 @@ fn sea_uv(uv: vec2f) -> vec2f {
     return uv * material.sea_place.zw + material.sea_place.xy;
 }
 
-fn sea_here(uv: vec2f, world: vec3f, albedo: vec3f, eye: vec3f, sun: vec3f, fp: f32) -> vec4f {
+// The imagery under the water as the sea shows it through: read by the
+// gain the derivation kept in the sea texture's second level, so that the
+// tone of a lagoon's bed meets the neighbouring tiles' along the edges
+// where the imagery's acquisitions do not. The imagery as it is where
+// there is no sea over it, or no derived texture to say.
+fn sea_bottom(uv: vec2f, albedo: vec3f, share: f32) -> vec3f {
+    if (material.flags.z < 0.5 || sea.anchor.w == 0.0 || share <= 0.0) { return albedo; }
+    let gain = textureSampleLevel(sea_tex, base_samp, sea_uv(uv), 1.0);
+    return albedo * mix(vec3f(1.0), sea_gain_of(gain), share);
+}
+
+// The pixel's share on the water side of the waterline (`sea_shore_share`):
+// the sea texture's alpha here and a pixel across and down, `uv_d` the
+// pixel's width in the mesh's uv.
+fn sea_shore_at(uv: vec2f, uv_d: vec2f, albedo: vec3f, pictured: bool, fp: f32) -> f32 {
+    if (material.flags.z < 0.5 || sea.anchor.w == 0.0) { return 0.0; }
+    let at = sea_uv(uv);
+    let a = textureSampleLevel(sea_tex, base_samp, at, 0.0).a;
+    let d = material.sea_place.zw * uv_d;
+    let ax = textureSampleLevel(sea_tex, base_samp, at + vec2f(d.x, 0.0), 0.0).a;
+    let ay = textureSampleLevel(sea_tex, base_samp, at + vec2f(0.0, d.y), 0.0).a;
+    let share = sea_shore_share(a, max(abs(ax - a), abs(ay - a)));
+    // About the texture's waterline, the pixel's own (`sea_pixel_share`).
+    let beach = textureSampleLevel(sea_tex, base_samp, at, 1.0).a;
+    return sea_pixel_share(share, a, beach, albedo, select(0.0, 1.0, pictured), fp);
+}
+
+fn sea_here(uv: vec2f, world: vec3f, albedo: vec3f, pictured: bool, share: f32, eye: vec3f, sun: vec3f, fp: f32) -> vec4f {
     //#SEA_HERE
+    if (sea.anchor.w == 0.0 || share <= 0.0) { return vec4f(0.0); }
     let texel = textureSampleLevel(sea_tex, base_samp, sea_uv(uv), 0.0);
-    let depth = sea_depth_of(texel.a);
-    if (sea.anchor.w == 0.0 || depth <= 0.0) { return vec4f(0.0); }
+    let here = sea_local_of(texel, albedo, pictured);
+    // The beach, from the second level's alpha (`sea_bottom` reads its
+    // colour): 1 at the waterline, 0 past the beach.
+    let beach = textureSampleLevel(sea_tex, base_samp, sea_uv(uv), 1.0).a;
+    let depth = sea_pixel_depth(here.depth, beach, fp);
     let p = sea_enu(world - sea.anchor.xyz);
     let surface = sea_surface(p, depth, fp);
     let v = sea_to_enu(normalize(eye - world));
@@ -413,11 +778,34 @@ fn sea_here(uv: vec2f, world: vec3f, albedo: vec3f, eye: vec3f, sun: vec3f, fp: 
     let sun_col = sea_sun_colour(s.z);
     let reflection = sea_reflection(surface, v);
     let sky_r = sea_flat_sky(reflection.xyz, s, sun_col);
-    // The water colour the imagery has here, when the texture carries one:
-    // display bytes, as the derivation keeps them.
-    let has_local = step(1.0 / 255.0, max(texel.r, max(texel.g, texel.b)));
-    let local = sea_srgb_to_linear(texel.rgb);
-    return sea_compose(p, depth, fp, surface, local, has_local, v, s, sun_col, sky_r, reflection.w, reflection.xyz);
+    // The water colour here: the texture's, or the picture's under the
+    // fragment (`sea_local_of`).
+    let local = here.colour;
+    let has_local = here.has;
+    let out = sea_compose(p, depth, fp, surface, local, has_local, albedo, select(0.0, 1.0, pictured), v, s, sun_col, sky_r, reflection.w, reflection.xyz, beach);
+    return vec4f(out.rgb, out.a * share);
+}
+
+// The brightness of what stands at `world`, `lambert` of the sun on it,
+// where no physical atmosphere is set.
+fn plain_light(world: vec3f, lambert: f32) -> f32 {
+    let ambient = view.params.x;
+    // The ground's own day and night (`DayNight`), stated where the sine of
+    // the twilight's depth (`sun_dir.w`) is above 0: read on the sun's
+    // elevation over the local vertical — the planet's under the eye, as the
+    // air reads it, never a facet's, so that a slope turned from a high sun
+    // is still in the day — from the night's brightness (x) to the day's
+    // (w), smoothly over the twilight. Drawn only where no physical
+    // atmosphere is set: with one, the air below lights the ground and this
+    // is never read.
+    let up = normalize(world - view.air.earth.xyz);
+    let elevation = dot(up, -view.sun_dir.xyz);
+    let twilight = view.sun_dir.w;
+    return select(
+        ambient + (1.0 - ambient) * lambert,
+        mix(ambient, view.params.w, smoothstep(-twilight, 0.0, elevation)),
+        twilight > 0.0,
+    );
 }
 
 @fragment
@@ -430,7 +818,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // know which case it is in.
     // `w` carries the covering-layer count, not opacity — see `blend_layer`.
     var ground = vec4f(albedo.rgb * first, 0.0);
+    // A steep face reads the imagery blurred and takes a grain instead
+    // (`view.steep`): the vertical is the Earth's, its centre the air's when
+    // there is one, as for a photograph's light below.
+    // A scene that is no planet has no vertical, and no face is steep.
+    var earth = view.air.earth;
+    if (atmosphere.shape.w != 0.0) {
+        earth = vec4f(atmosphere.centre.xyz + atmosphere.eye.xyz, atmosphere.centre.w);
+    }
+    var steep = 0.0;
+    // The footprint of the pixel on the ground, metres: taken here, in
+    // uniform control flow, for the sea bed's reading and the sea's own.
+    let across = dpdx(in.world);
+    let down = dpdy(in.world);
+    let fp = max(length(across), length(down));
+    var blur = 0.0;
+    if (earth.w > 0.0 && any(vec4f(view.steep.zw, view.steep_cells.zw) > vec4f(0.0))) {
+        let up = normalize(in.world - earth.xyz);
+        steep = steepness(normalize(in.normal), up);
+        blur = steep * max(view.steep.z, blur_over(view.steep_cells.z, across, down, up));
+    }
+    let under = sea_bed_bias_at(in.uv, fp);
+    // One bias for the layers read below: a steep face's and the sea bed's,
+    // each coarser, added.
+    steep_bias = blur + under;
     //#IMAGERY_SAMPLES
+    // The grain given back where the blur took the photograph's detail:
+    // on the imagery draped over the ground only, never on content that
+    // owns its texturing (a wall, a photogrammetric mesh).
+    if (steep > 0.0 && ground.w > 0.0 && material.flags.y < 0.5) {
+        ground = vec4f(ground.rgb * (1.0 + view.steep.w * steep * grain(in.fixed)), ground.w);
+    }
     let layers = ground.w;
     // On the first pass the surface is opaque, whatever its layers did — the
     // base colour is behind them and there is nothing underneath to reveal. On a
@@ -451,6 +869,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // colour as it was, bit for bit.
     let part = first < 0.5 && layers > 0.0 && layers < 1.0;
     albedo = vec4f(ground.rgb / select(1.0, layers, part), opacity);
+    // Under the light, as a colour the ground itself has.
+    //#PAINTED
 
     var n = normalize(in.normal);
     // `KHR_materials_unlit`: the colour already carries its light — a
@@ -468,19 +888,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         }
         n = normalize(in.world - centre);
     }
-    let height = dot(n, -view.sun_dir.xyz);
-    let lambert = max(height, 0.0);
-    let ambient = view.params.x;
-    let light = select(
-        ambient + (1.0 - ambient) * lambert,
-        mix(ambient, view.params.w, smoothstep(-TWILIGHT, 0.0, height)),
-        view.params.w > 0.0,
-    );
+    // A steep face's own relief takes the light (`SteepFaces::relief`), on
+    // the imagery draped over the ground only, as its grain; what stands
+    // before the sun is still looked up from the ground as it is.
+    let drawn = n;
+    if (steep > 0.0 && view.steep_cells.w > 0.0 && layers > 0.0 && material.flags.y < 0.5) {
+        let slope = grain_slope(in.fixed, fp) * view.steep_cells.w * steep;
+        n = normalize(n - (slope - n * dot(slope, n)));
+    }
+    var lambert = max(dot(n, -view.sun_dir.xyz), 0.0);
+    // What the sun's map takes from the sun, where the frame has shadows:
+    // nothing is read, and nothing changes, without them.
+    var sun_share = 1.0;
+    if (sun_map.shadow.x > 0.0 && lambert > 0.0) {
+        sun_share = 1.0 - sun_map.shadow.x * (1.0 - sunlit(in.world, drawn));
+        lambert *= sun_share;
+    }
+    let light = plain_light(in.world, lambert);
 
     let mode = view.params.y;
     // The uv a pixel spans: taken here, in uniform control flow, for the
     // level views' tile edges.
     let uv_d = fwidth(in.uv);
+    // The waterline's feather, for the sea and the bed under it.
+    let share = sea_shore_at(in.uv, uv_d, albedo.rgb, layers > 0.0, fp);
     // The role and the capped levels share the last lane.
     let role = material.levels.w % 4.0;
     let capped = floor(material.levels.w / 4.0);
@@ -497,13 +928,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         let c = cap_colour(material.levels.x, capped);
         return vec4f(tile_marks(c, in.uv, role, lambert, uv_d), first);
     }
-    // The footprint of the pixel on the ground, metres: taken here, in
-    // uniform control flow, for the sea below.
-    let fp = max(length(dpdx(in.world)), length(dpdy(in.world)));
     if (mode == DIAGNOSTIC_SEA) {
         let texel = textureSampleLevel(sea_tex, base_samp, sea_uv(in.uv), 0.0);
         // Land, grey; darker where the tile came with no mask at all.
-        if (texel.a <= 0.0) { return vec4f(select(vec3f(0.3), vec3f(0.1), texel.r > 0.5), first); }
+        if (!sea_is_water(texel.a)) { return vec4f(select(vec3f(0.3), vec3f(0.1), texel.r > 0.5), first); }
         let uncoloured = 1.0 - step(1.0 / 255.0, max(texel.r, max(texel.g, texel.b)));
         return vec4f(uncoloured, 0.3 + 0.7 * (1.0 - texel.a), 1.0, 1.0);
     }
@@ -530,6 +958,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // The outlines, over the picture as it is drawn below — after its light
     // and its air, so the line is the same line at every distance.
     let outlines = view.params.z > 0.5;
+    if (mode == DIAGNOSTIC_SHADOW) {
+        if (sun_map.shadow.x <= 0.0) { return vec4f(0.0, 0.0, 0.5, first); }
+        // The map read, by a tint: none the finest, then blue, then green.
+        var map = -1;
+        for (var i = i32(sun_map.shadow.y) - 1; i >= 0; i--) {
+            if (sun_map_holds(sun_map_place(in.world, u32(i)))) { map = i; }
+        }
+        if (map < 0) { return vec4f(0.6, 0.0, 0.0, first); }
+        let which = select(select(vec3f(0.8, 1.0, 0.8), vec3f(0.8, 0.85, 1.0), map == 1), vec3f(1.0), map == 0);
+        let reached = 0.1 + 0.9 * sunlit(in.world, drawn);
+        let tint = which * select(vec3f(1.0), vec3f(1.0, 0.85, 0.5), dot(n, -view.sun_dir.xyz) <= 0.0);
+        return vec4f(vec3f(reached) * tint, first);
+    }
     // Unlit: the imagery exactly as sampled, with lighting and air removed. If
     // the black survives this, no amount of sun or atmosphere caused it.
     if (mode == DIAGNOSTIC_UNLIT) {
@@ -537,8 +978,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         // the real picture is drawn this way with the lighting off, the
         // viewer's default, and the sea replaces the imagery rather than
         // lighting it. Composed for the display, as the lit paths take it.
-        let water = sea_here(in.uv, in.world, albedo.rgb, view.air.eye.xyz, -view.sun_dir.xyz, fp);
-        var c = mix(albedo.rgb, sea_srgb_to_linear(water.rgb), water.a);
+        let water = sea_here(in.uv, in.world, albedo.rgb, layers > 0.0, share, view.air.eye.xyz, -view.sun_dir.xyz, fp);
+        var c = mix(sea_bottom(in.uv, albedo.rgb, share), sea_srgb_to_linear(water.rgb), water.a);
         if (outlines) { c = outlined(c, in.uv, uv_d); }
         return vec4f(c, opacity);
     }
@@ -555,7 +996,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         var facing = n;
         if (dot(facing, p) > 0.0) { facing = -facing; }
         let x = p - atmosphere.centre.xyz;
-        let ground = atmosphere.centre.xyz + normalize(x) * (atmosphere.centre.w + in.height);
+        // The ground drawn, and the ground the air is read at: never
+        // under the sea's floor (`air_ground`) — a surface whose ocean is
+        // the sea floor would fill the sea with air.
+        let drawn = atmosphere.centre.xyz + normalize(x) * (atmosphere.centre.w + in.height);
+        let ground = air_ground(drawn, atmosphere.earth.xyz);
+        let height = length(ground - atmosphere.centre.xyz) - atmosphere.centre.w;
         let ambient = max(
             atmosphere.ambient.xyz + atmosphere.sh_x.xyz * facing.x + atmosphere.sh_y.xyz * facing.y
                 + atmosphere.sh_z.xyz * facing.z,
@@ -566,10 +1012,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         // the physical sky's own reflection is a later refinement.
         // The glint is the sun's where the air shows it from this water
         // (`lifted_towards`), as the film's.
-        let sun = lifted_towards(atmosphere.sun.xyz, normalize(x), in.height);
-        let water = sea_here(in.uv, in.world, albedo.rgb, atmosphere.eye.xyz, sun, fp);
+        let sun = lifted_towards(atmosphere.sun.xyz, normalize(x), height);
+        let water = sea_here(in.uv, in.world, albedo.rgb, layers > 0.0, share, atmosphere.eye.xyz, sun, fp);
         // Composed for the display; the air lights linear reflectance.
-        let base = mix(albedo.rgb, sea_srgb_to_linear(water.rgb), water.a);
+        let base = mix(sea_bottom(in.uv, albedo.rgb, share), sea_srgb_to_linear(water.rgb), water.a);
         // A material whose colour carries its light is its photograph moved
         // by the light there (`baked_seen_through`, the film's filter), never
         // lit as a reflectance: lit so, it is lit twice.
@@ -577,9 +1023,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         if (material.flags.y > 0.5) {
             radiance = baked_seen_through(base, ground, ambient, veil_graded(air.veil), air.through);
         } else {
-            radiance = ground_seen_through(
-                base, p, ground, facing, ambient, 1.0, veil_graded(air.veil), air.through,
-            );
+            if (sun_map.photo.x > 0.5) {
+                radiance = photo_seen_through(
+                    base, ground, facing, ambient, sun_share, veil_graded(air.veil), air.through,
+                );
+            } else {
+                radiance = ground_seen_through(
+                    base, p, ground, facing, ambient, sun_share, veil_graded(air.veil), air.through,
+                );
+            }
         }
         var seen = graded(radiance);
         if (outlines) { seen = outlined(seen, in.uv, uv_d); }
@@ -589,12 +1041,110 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // and seen through the air: the film's own composition (its resolve
     // stage), so that what is seen here is what a film shows. Its colour is
     // composed for the display; the ground is lit in linear light.
-    let water = sea_here(in.uv, in.world, albedo.rgb, view.air.eye.xyz, -view.sun_dir.xyz, fp);
-    let base = mix(albedo.rgb, sea_srgb_to_linear(water.rgb), water.a);
+    let water = sea_here(in.uv, in.world, albedo.rgb, layers > 0.0, share, view.air.eye.xyz, -view.sun_dir.xyz, fp);
+    let base = mix(sea_bottom(in.uv, albedo.rgb, share), sea_srgb_to_linear(water.rgb), water.a);
     let shown = base * light;
     var seen = aerial_perspective(shown, in.world, in.height, view.air);
     if (outlines) { seen = outlined(seen, in.uv, uv_d); }
     return vec4f(seen, albedo.a);
+}
+
+// A host's shapes that stand in the scene (`OverlayDepth::Scene`): lit as
+// ground whose colour is its own, by the same sun, sky, night and air, and
+// shaded by the sun's maps. `WorldOverlayView`, in the tile's place.
+struct ShapeView {
+    view_proj: mat4x4f,
+    right: vec4f,
+    up: vec4f,
+    // The eye, the frame's render origin, from the shapes' packing origin.
+    eye: vec4f,
+}
+@group(1) @binding(0) var<uniform> shapes: ShapeView;
+
+struct ShapeOut {
+    @builtin(position) clip: vec4f,
+    @location(0) color: vec4f,
+    @location(1) normal: vec3f,
+    @location(2) world: vec3f,
+}
+
+@vertex
+fn vs_shape(
+    @location(0) position: vec3f,
+    @location(1) color: vec4f,
+    @location(2) normal: vec3f,
+    @location(3) flags: u32,
+) -> ShapeOut {
+    var out: ShapeOut;
+    out.clip = shapes.view_proj * vec4f(position, 1.0);
+    out.color = color;
+    out.normal = normal;
+    out.world = position - shapes.eye.xyz;
+    return out;
+}
+
+// The same, into the sun's map its pass is drawing.
+@vertex
+fn vs_shape_sun(@location(0) position: vec3f) -> @builtin(position) vec4f {
+    var clip = sun_pass * vec4f(position - shapes.eye.xyz, 1.0);
+    clip.z = max(clip.z, 0.0);
+    return clip;
+}
+
+@fragment
+fn fs_shape(in: ShapeOut) -> @location(0) vec4f {
+    if (in.color.a <= 0.0) { return vec4f(0.0); }
+    let base = in.color.rgb / in.color.a;
+    let to_eye = normalize(view.air.eye.xyz - in.world);
+    // A thing without a normal is thin and round: the side the eye sees.
+    var n = to_eye;
+    if (dot(in.normal, in.normal) > 0.0) { n = normalize(in.normal); }
+    if (dot(n, to_eye) < 0.0) { n = -n; }
+    var sun_share = 1.0;
+    if (sun_map.shadow.x > 0.0) {
+        sun_share = 1.0 - sun_map.shadow.x * (1.0 - sunlit(in.world, n));
+    }
+    if (atmosphere.shape.w == 0.0 || view.params.y == DIAGNOSTIC_UNLIT) {
+        let lambert = max(dot(n, -view.sun_dir.xyz), 0.0) * sun_share;
+        return vec4f(base * plain_light(in.world, lambert) * in.color.a, in.color.a);
+    }
+    let ground = in.world - atmosphere.eye.xyz;
+    let ambient = max(
+        atmosphere.ambient.xyz + atmosphere.sh_x.xyz * n.x + atmosphere.sh_y.xyz * n.y
+            + atmosphere.sh_z.xyz * n.z,
+        vec3f(0.0),
+    );
+    let air = air_seen(ground);
+    let seen = ground_seen_through(
+        base, ground, ground, n, ambient, sun_share, veil_graded(air.veil), air.through,
+    );
+    return vec4f(graded(seen) * in.color.a, in.color.a);
+}
+
+// A flat shape of its own colour that receives shadows (`OverlayShadow`): a
+// shadow takes the sun and leaves the sky, so what is shaded keeps the share
+// of its light the sky gives level ground, as an overlay of a film does
+// (`overlay.wgsl`). With no physical atmosphere, the ground's ambient term is
+// that share.
+@fragment
+fn fs_shape_shaded(in: ShapeOut) -> @location(0) vec4f {
+    if (sun_map.shadow.x <= 0.0) { return in.color; }
+    var left = view.params.x;
+    var to_sun = -view.sun_dir.xyz;
+    if (atmosphere.shape.w != 0.0) {
+        let luma = vec3f(0.2126, 0.7152, 0.0722);
+        let ground = in.world - atmosphere.eye.xyz;
+        let up = normalize(ground - atmosphere.centre.xyz);
+        let lights = lights_at(ground);
+        let sky = dot(ground_light_of(lights, up, atmosphere.ambient.xyz, 0.0), luma);
+        let whole = sky + dot(lights.sun, luma);
+        left = select(1.0, sky / whole, whole > 0.0);
+        to_sun = atmosphere.sun.xyz;
+    }
+    // Looked up from a little towards the sun: a shape does not shade itself.
+    let share = sunlit(in.world, to_sun);
+    let kept = 1.0 - sun_map.shadow.x * (1.0 - share) * (1.0 - left);
+    return vec4f(in.color.rgb * kept, in.color.a);
 }
 
 /// What the air between the eye and this fragment does to its colour.
