@@ -5092,6 +5092,43 @@ mod hard_limit {
         assert_eq!(d.draw.get(mesh(p)).map(|i| i.role), Some(Role::Exact));
         assert!(r.b.ledger().gpu[Class::TerrainMesh] <= Bytes(MESH.0 * 4));
     }
+
+    /// The same at the drapes' ceiling: the parent is drawn only dressed, so
+    /// its drape takes the reserve as its mesh does. Held back, it would wait
+    /// for room that its children keep until it is drawn. Whether its mesh
+    /// is there first or not: that moves the drape's urgency.
+    #[test]
+    fn a_coarsening_parents_drape_uses_the_reserve_at_the_ceiling() {
+        for mesh_first in [false, true] {
+            let mut c = Rig::interactive_config();
+            c.target[Class::Drape] = drape();
+            c.overflow[Class::Drape] = Bytes::ZERO;
+            c.hard_limit[Class::Drape] = Bytes(drape().0 * 4);
+            c.hard_reserve_percent = 25;
+            let mut r = Rig::new(c);
+            let p = t(2, 1, 1);
+            let kids = children(p);
+            // Three children's drapes fill the ceiling less its reserve.
+            r.settle(&drawn_draped(&kids[..3], 4), 30);
+            assert_eq!(r.b.ledger().gpu[Class::Drape], Bytes(drape().0 * 3));
+            let wanted = drawn_draped(&[p], 3);
+            if mesh_first {
+                for _ in 0..10 {
+                    let d = r.step(&wanted);
+                    r.load_where(|r| matches!(r, ResourceId::Mesh(_)));
+                    r.upload(&d);
+                }
+                assert!(r.b.resource(mesh(p)).is_some_and(|v| v.gpu > Bytes::ZERO));
+            }
+            let d = r.settle(&wanted, 30);
+            assert_eq!(
+                d.draw.get(mesh(p)).map(|i| i.role),
+                Some(Role::Exact),
+                "its mesh first: {mesh_first}"
+            );
+            assert!(r.b.ledger().gpu[Class::Drape] <= Bytes(drape().0 * 4));
+        }
+    }
 }
 
 mod acknowledged {

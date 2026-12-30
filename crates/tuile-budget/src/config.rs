@@ -401,8 +401,8 @@ pub struct BudgetConfig {
     /// profile from the device. Batch: [`Bytes::MAX`].
     pub hard_limit: PerClass<Bytes>,
     /// The part of `hard_limit`, in percent, kept for swaps that shrink the
-    /// set: a coarser parent replacing its drawn children. Other work stops
-    /// below it, so a zoom-out at the ceiling can always complete.
+    /// set: a coarser parent, its drapes too, replacing its drawn children.
+    /// Other work stops below it, so a zoom-out at the ceiling can always complete.
     pub hard_reserve_percent: u8,
     /// Decoded CPU bytes kept off the GPU (the second tier), all classes.
     /// A target like the GPU's: retargeted with them
